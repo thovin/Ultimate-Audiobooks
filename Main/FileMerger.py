@@ -1,14 +1,15 @@
 from Settings import getSettings
 import mutagen
 import re
-import subprocess
 import logging
 import tempfile
 from pathlib import Path
 import os
 import shutil
-from Util import sanitizeFile, getAudioFiles, getUniquePath
-from BookStatus import skipBook, failBook, setOriginalPath
+import Util
+from Util import getAudioFiles, runFfmpeg, getAudioCodec, FFMPEG_PROGRESS_ARGS, ALWAYS_TRANSCODE_TYPES
+import Reporter
+import Safety
 
 log = logging.getLogger(__name__)
 settings = None
@@ -119,91 +120,166 @@ def orderByTitle(tracks, folderPath=None):
             return tracksOut
     
 
-def mergeBook(folderPath, outPath = False, move = False):
-    log.debug("Begin merging chapters in " + folderPath.name)
-    files = [f for f in folderPath.glob('*') if f.suffix.lower() in ('.mp3', '.mp4')]
+class MergePlanError(Exception):
+    """A chapter folder that cannot be merged. The message is the reason shown to the user."""
 
-    if len(files) < 1:
-        files = [f for f in folderPath.glob('*') if f.suffix.lower() in ('.m4a', '.m4b')]
 
-    if len(files) < 1:
-        files = [f for f in folderPath.glob('*') if f.suffix.lower() == '.flac']
+class MergeJob:
+    #pickled to ProcessPoolExecutor workers, so hold only simple values
+    def __init__(self, folderPath, files, concatPath, chapPath, finalPath, transcode, move, search):
+        self.folderPath = Path(folderPath)
+        self.files = [str(f) for f in files]  #the chapters, in book order
+        self.concatPath = str(concatPath)
+        self.chapPath = str(chapPath)
+        self.finalPath = str(finalPath)       #the merged file, in this run's temp folder
+        self.transcode = transcode
+        self.move = move
+        self.search = search                  #what to look the book up by, known before any merging
+        self.chapters = len(self.files)
 
-    if len(files) < 1:
-        log.warning("No audio files found in " + folderPath.name + ". Nothing to merge.")
-        return None
 
-    isFlac = files[0].suffix.lower() == '.flac'
-    # FLAC chapters are merged directly to M4B/AAC: stream-copy via concat doesn't update
-    # FLAC's internal sample numbers, causing non-monotonic DTS. Transcoding in one pass
-    # avoids a broken intermediate file and a redundant decode/encode cycle.
-    outSuffix = '.m4b' if isFlac else files[0].suffix
-    codec_args = ['-c:a', 'aac', '-q:a', '3'] if isFlac else ['-codec', 'copy']
+#the first group with any files wins, so a folder is only ever merged as one kind of audio
+_CHAPTER_GROUPS = (('.mp3', '.mp4'), ('.m4a', '.m4b'), ('.flac',), ('.opus',), ('.ogg', '.oga'), ('.wav',), ('.wma',))
 
-    newName = folderPath.name + " - " + files[0].stem + outSuffix
-    newFilepath = getUniquePath(newName, outPath if outPath else folderPath)
 
+def chapterFiles(folderPath):
+    """The audio files of one chapter folder that make up its book (see _CHAPTER_GROUPS)."""
+    candidates = getAudioFiles(Path(folderPath))
+    for suffixes in _CHAPTER_GROUPS:
+        files = [f for f in candidates if f.suffix.lower() in suffixes]
+        if files:
+            return files
+    return []
+
+
+def findChapterFolders(root, batch, tempRoot):
+    """Folders under root that hold audio, deepest first, at most batch of them. The root itself and the
+    temp folder are never books."""
+    root, tempRoot = Path(root), Path(tempRoot)
+    found = []
+
+    def walk(folder):
+        for sub in sorted(p for p in folder.iterdir() if p.is_dir() and p != tempRoot):
+            if len(found) >= batch:
+                return
+            walk(sub)
+        if folder != root and len(found) < batch and chapterFiles(folder):
+            found.append(folder)
+
+    walk(root)
+    return found
+
+
+def searchTextFor(folderPath, track):
+    """What to search for a chapter folder before it is merged: the chapters' album and author tags when
+    they have them (chapter *titles* are no use), else the folder name."""
+    album = ""
+    author = ""
+    try:
+        if Util.canReadTags(track):
+            values = track.get('album') or []
+            album = str(values[0]).strip() if values else ""
+            author = Util.getAuthor(track)
+    except Exception:
+        log.debug("Could not read search hints from chapter tags", exc_info=True)
+
+    if album and author:
+        return f"{album} - {author}"
+    return album or Path(folderPath).name
+
+
+def runMergeJob(job, settings=None):
+    """The ffmpeg half of a merge. Runs in a pool worker and touches no book-status state.
+
+    Writes a hidden partial beside the merged file's name, checks it against the chapters' combined
+    length, and renames it into place; returns True on success."""
+    Reporter.bookStep(Reporter.STEP_MERGE, job.folderPath.name,
+                      f"{job.chapters} chapter{'s' if job.chapters != 1 else ''}")
+    log.debug("Begin combining")
+
+    final = Path(job.finalPath)
+    partial = Safety.partialFor(final)
+    partial.unlink(missing_ok=True)
+
+    # Chapters in these formats are merged directly to M4B/AAC: stream-copy via concat doesn't
+    # update FLAC's internal sample numbers, causing non-monotonic DTS, and none of them can sit in
+    # an MP4 container as-is anyway. Transcoding in one pass avoids a broken intermediate file and a
+    # redundant decode/encode cycle.
+    codecArgs = ['-c:a', 'aac', '-q:a', '3'] if job.transcode else ['-codec', 'copy']
+    cmd = ['ffmpeg',
+           '-nostdin',  #never prompt on stdin (a prompt would hang the run)
+           '-y',        #the target is this job's own partial
+           '-f', 'concat',
+           '-safe', '0',
+           '-i', job.concatPath,
+           '-i', job.chapPath, "-map_metadata", "1",
+           *codecArgs,
+           '-vn',   #disable video
+           '-hide_banner',  #suppress version/build info header
+           '-loglevel', 'error']
+    if Util.ffmpegThreads > 0:
+        cmd += ['-threads', str(Util.ffmpegThreads)]
+    cmd += [*FFMPEG_PROGRESS_ARGS, 'file:' + str(partial)]
+
+    #TODO manually parse out ffmpeg warnings like "Error reading comment frame, skipped", "Incorrect BOM value", "Application provided invalid, non monotonically increasing dts to muxer in <stream 0: 182540921472 >= 182539260288>"
+
+    lengths = [Safety.probeDuration(f) for f in job.files]
+    expected = sum(lengths) if all(length is not None for length in lengths) else -1
+
+    try:
+        if not runFfmpeg(cmd, Reporter.STEP_MERGE, job.folderPath.name, expected):
+            partial.unlink(missing_ok=True)
+            return False
+        if not Safety.verifyOutput(partial, expected):
+            log.error(f"Merged output for {job.folderPath.name} did not verify (missing, empty or the wrong length)")
+            partial.unlink(missing_ok=True)
+            return False
+        Safety.commit(partial, final)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+    return True
+
+
+def cleanupMerge(job, removeChapters):
+    """Remove a merge's working files. removeChapters=True also removes the chapter files themselves: only
+    ever after the book's final output exists, because until then they are the book's only complete copy."""
+    paths = [job.concatPath, job.chapPath, job.finalPath]
+    if removeChapters:
+        paths += job.files
+    for path in paths:
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            log.debug("Could not remove %s", path, exc_info=True)
+
+
+def prepareMerge(folderPath, workDir, number):
+    """Order a folder's chapters and write the lists ffmpeg needs, without merging anything or touching
+    the chapter files. Returns (MergeJob, firstTrack); raises MergePlanError for a folder that can't be
+    merged. firstTrack is the first chapter as mutagen opened it, for seeding the metadata search."""
+    folderPath = Path(folderPath)
+    log.debug("Planning merge of chapters in " + folderPath.name)
+    files = chapterFiles(folderPath)
+    if not files:
+        raise MergePlanError("No audio files found")
+
+    needsTranscode = files[0].suffix.lower() in ALWAYS_TRANSCODE_TYPES
+    outSuffix = '.m4b' if needsTranscode else files[0].suffix.lower()
     log.debug(str(len(files)) + " chapters detected")
-
-    #TODO (rename) when --rename is working, apply here
-    #TODO process merges at end like conversions?
+    #the merged file is only an intermediate in the temp folder; --rename is applied when Processing places it in the output
     #TODO improve processing for multiple disks not in metadata
 
-    for i in range(len(files)):
-        if settings.move:
-            files[i] = sanitizeFile(files[i])
-        else:
-            path, name = os.path.split(files[i])
-            copyFile = shutil.copy(files[i], os.path.join(path, f"COPY{name}"))
-            files[i] = sanitizeFile(copyFile)
+    pieces = orderFiles(files)   #raises MergePlanError when the order can't be worked out
+    concatPath, chapPath = createTempFiles(pieces, workDir)
+    finalPath = Path(workDir) / f"book-{number:03d}{outSuffix}"
+    first = pieces[0]
+    job = MergeJob(folderPath, [p.filename for p in pieces], concatPath, chapPath, finalPath,
+                   needsTranscode, settings.move, searchTextFor(folderPath, first))
+    return job, first
 
-    pieces = orderFiles(files, folderPath)
 
-    if len(pieces) == 0:
-        return
-
-    # TODO When sanitizing chapter files, worth trying to keep the original name in chapter metadata?
-    tempConcatFilePath, tempChapFilePath = createTempFiles(pieces, folderPath)
-
-    cmd = ['ffmpeg',
-        '-nostdin',  #never prompt on stdin (a prompt would hang the run)
-        '-f', 'concat',
-        '-safe', '0',
-        '-i', tempConcatFilePath,
-        '-i', tempChapFilePath, "-map_metadata", "1",
-        *codec_args,
-        '-vn',   #disable video
-        '-hide_banner',  #suppress version/build info header
-        '-loglevel', 'error',
-        '-stats',    #adds back the progress bar loglevel hides
-        newFilepath
-        ]
-
-        #TODO manually parse out ffmpeg warnings like "Error reading comment frame, skipped", "Incorrect BOM value", "Application provided invalid, non monotonically increasing dts to muxer in <stream 0: 182540921472 >= 182539260288>"
-    
-    log.debug("Begin combining")
-    try:
-        subprocess.run(cmd, check=True)
-        
-        # Register original path for merged file in temp folder
-        if outPath:
-            setOriginalPath(newFilepath, folderPath)
-
-        if move:
-            with open(tempConcatFilePath, 'r') as t:
-                for line in t:
-                    os.remove(line[5:].strip().strip('\''))
-
-    except subprocess.CalledProcessError as e:
-        failBook(folderPath, "ffmpeg error during chapter merge")
-        return
-    
-    os.remove(tempConcatFilePath)
-    os.remove(tempChapFilePath)
-
-    return newFilepath
-
-def orderFiles(files, folderPath=None):
+def orderFiles(files):
     pieces = []
     tracks = []
     hasMultipleDisks = False
@@ -211,9 +287,10 @@ def orderFiles(files, folderPath=None):
     for file in files:
         try:
             track = mutagen.File(file, easy=True)
-        except mutagen.mp3.HeaderNotFoundError:
-            failBook(folderPath, "Corrupt or unreadable audio file")
-            return []
+        except Exception:
+            raise MergePlanError("Corrupt or unreadable audio file") from None
+        if track is None:
+            raise MergePlanError("Corrupt or unreadable audio file")
 
         tracks.append(track)
 
@@ -231,29 +308,28 @@ def orderFiles(files, folderPath=None):
         pass
 
     if len(pieces) == 0:
-        pieces = orderByTitle(tracks, folderPath)
+        pieces = orderByTitle(tracks)
 
     if len(pieces) == 0:
-        if folderPath:
-            failBook(folderPath, "Failed to order files")
-    else:
-        log.debug("Pieces ordered")
+        raise MergePlanError("Failed to order files")
 
+    log.debug("Pieces ordered")
     return pieces
 
-def createTempFiles(pieces, folderPath):
+
+def createTempFiles(pieces, workDir):
     log.debug("Write files to tempConcatFileList")
-    tempConcatFilepath = ""
-    tempChapFilepath = ""
-    with tempfile.NamedTemporaryFile(delete=False, mode='w', suffix='.txt', dir=folderPath) as tempConcatFile, \
-    tempfile.NamedTemporaryFile(delete=False, mode='w', suffix='.txt', dir=folderPath) as tempChapFile:
-        #TODO skip books when this errors instead of crashing whole script? Especially on the for p loop. //This should be solved by checking for empty pieces list. Keep an eye on it.
+    with tempfile.NamedTemporaryFile(delete=False, mode='w', suffix='.txt', dir=workDir) as tempConcatFile, \
+    tempfile.NamedTemporaryFile(delete=False, mode='w', suffix='.txt', dir=workDir) as tempChapFile:
         runningTime = 0
         chapCount = 1
         tempChapFile.write(";FFMETADATA1\n")
 
         for p in pieces: #p = mutagen easyMP*
-            tempConcatFile.write(f"file '{p.filename}'\n")
+            #the concat list's quoting: a single quote inside a quoted name is written '\'' (close, escaped quote, reopen).
+            #That is all that is needed to refer to a chapter by its real name, so the chapters are never renamed.
+            path = str(Path(p.filename).resolve()).replace("'", "'\\''")
+            tempConcatFile.write(f"file '{path}'\n")
 
             tempChapFile.write("[CHAPTER]\n")
             tempChapFile.write("TIMEBASE=1/1000\n")
@@ -263,53 +339,4 @@ def createTempFiles(pieces, folderPath):
             tempChapFile.write(f"title=Chapter {chapCount}\n\n")
             chapCount += 1
 
-        tempConcatFilepath = tempConcatFile.name
-        tempChapFilepath = tempChapFile.name
-
-
-
-    return tempConcatFilepath, tempChapFilepath
-
-
-def combineAndFindChapters(startPath, outPath, counter, root):
-    #filepaths or path objects?
-    #outpath is a temp dir, no need for naming
-    #if single books are found they are returned, so this works for mixed whole and chapter books 
-
-    subfolders = [path for path in startPath.glob('*') if path.is_dir()]
-    if outPath in subfolders:
-        subfolders.remove(outPath)    #prevents Ultimate temp from being processed
-    for folder in subfolders:
-        if counter <= settings.batch:
-            if settings.move:
-                counter = combineAndFindChapters(folder, outPath, counter, root)
-            else:
-                pass    #TODO
-        else:
-            return counter
-        
-
-
-    #TODO this doesn't work when copying
-    #TODO delete chapter files and/or folder after processing. Make sure you don't accidently kill subs.
-    files = getAudioFiles(startPath)
-    if not files or startPath == root:    #ignore files in the root folder
-        pass
-    elif len(files) == 1:
-        counter += 1
-        originalFile = files[0]
-        newFile = outPath / f"{files[0].name}"
-        files[0].rename(newFile)
-        # Register original path for files moved to temp folder
-        setOriginalPath(newFile, originalFile)
-    elif len(files) > 1:
-        counter += 1
-        mergeBook(startPath, outPath, settings.move)
-
-    return counter
-
-    '''
-    If -M, nuke emptied folder. Ensure there are no unchecked subfolders first!
-    Either way, combined files should be put into outpath
-
-    '''
+        return tempConcatFile.name, tempChapFile.name

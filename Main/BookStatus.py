@@ -2,11 +2,16 @@ import logging
 from pathlib import Path
 from Settings import getSettings
 import shutil
+import threading
+
+import Reporter
 
 log = logging.getLogger(__name__)
 settings = None
 
-# Track all skipped and failed books
+# Track all skipped and failed books. Guarded by _lock: completions can be handled on more than one
+# thread (the run thread and a scheduler's drain thread), and the dedup check below is check-then-act.
+_lock = threading.RLock()
 _skips = []
 _fails = []
 
@@ -29,6 +34,11 @@ def setOriginalPath(currentPath, originalPath):
     current = Path(currentPath).resolve()
     original = Path(originalPath).resolve()
     _originalPaths[current] = original
+
+def getOriginalPath(item):
+    """The path an item had before it was moved to a temp folder, or the item itself if it was never moved."""
+    item = Path(item)
+    return _originalPaths.get(item.resolve(), item)
 
 def _getRelativePath(item):
     """
@@ -103,123 +113,119 @@ def _moveItem(item, destDir, itemType="book"):
     try:
         if item.is_dir():
             shutil.move(str(item), str(dest))
-            log.info(f"Moved {itemType} folder: {item.name} -> {dest.name}")
+            log.debug(f"Moved {itemType} folder: {item.name} -> {dest.name}")
         else:
             item.rename(dest)
-            log.info(f"Moved {itemType} file: {item.name} -> {dest.name}")
+            log.debug(f"Moved {itemType} file: {item.name} -> {dest.name}")
         return True
     except Exception as e:
         log.error(f"Error moving {itemType} {item.name}: {e}")
         return False
 
-def skipBook(item, reason=None):
+def skipBook(item, reason=None, bookId=None):
     """
     Mark a book (file or folder) as skipped and move it immediately.
-    
+
     Args:
         item: Path object (file or folder) to mark as skipped
         reason: Optional reason string for logging
+        bookId: the book's identity for the front end. Pass it whenever the caller isn't the serial
+                book loop; left out, the event is attributed to the process's current book.
     """
     item = Path(item)
-    
-    # Avoid duplicates
-    if item in _skips:
-        log.debug(f"Book already in skip list: {item.name}")
-        return
-    
-    _skips.append(item)
-    
-    reason_msg = f" - {reason}" if reason else ""
-    relPath = _getRelativePath(item)
-    log.info(f"Skipping book: \"{relPath}\"{reason_msg}")
 
-    # In copy mode the run is non-destructive, so record the skip but leave the original in place
-    if settings is None:
-        loadSettings()
-    if settings is not None and not settings.move:
-        log.info(f"Copy mode: leaving \"{item.name}\" in place")
-        return
+    with _lock:
+        # Avoid duplicates
+        if item in _skips:
+            log.debug(f"Book already in skip list: {item.name}")
+            return
 
-    # Move immediately (directory will be created in _moveItem if needed)
-    skipDir = _getSkipDir()
-    _moveItem(item, skipDir, "book")
+        _skips.append(item)
 
-def failBook(item, reason=None):
+        relPath = _getRelativePath(item)
+        Reporter.bookFinished(Reporter.STATUS_SKIPPED, relPath, reason, bookId=bookId)
+
+        # In copy mode the run is non-destructive, so record the skip but leave the original in place
+        if settings is None:
+            loadSettings()
+        if settings is not None and not settings.move:
+            log.debug(f"Copy mode: leaving \"{item.name}\" in place")
+            return
+
+        # Move immediately (directory will be created in _moveItem if needed)
+        skipDir = _getSkipDir()
+        _moveItem(item, skipDir, "book")
+
+def failBook(item, reason=None, bookId=None):
     """
     Mark a book (file or folder) as failed and move it immediately.
-    
+
     Args:
         item: Path object (file or folder) to mark as failed
         reason: Optional reason string for logging
+        bookId: see skipBook
     """
     item = Path(item)
-    
-    # Avoid duplicates
-    if item in _fails:
-        log.debug(f"Book already in fail list: {item.name}")
-        return
-    
-    _fails.append(item)
-    
-    reason_msg = f" - {reason}" if reason else ""
-    relPath = _getRelativePath(item)
-    log.error(f"Failed book: \"{relPath}\"{reason_msg}")
 
-    # In copy mode the run is non-destructive, so record the failure but leave the original in place
-    if settings is None:
-        loadSettings()
-    if settings is not None and not settings.move:
-        log.info(f"Copy mode: leaving \"{item.name}\" in place")
-        return
+    with _lock:
+        # Avoid duplicates
+        if item in _fails:
+            log.debug(f"Book already in fail list: {item.name}")
+            return
 
-    # Move immediately (directory will be created in _moveItem if needed)
-    failDir = _getFailDir()
-    _moveItem(item, failDir, "book")
+        _fails.append(item)
+
+        relPath = _getRelativePath(item)
+        Reporter.bookFinished(Reporter.STATUS_FAILED, relPath, reason, bookId=bookId)
+
+        # In copy mode the run is non-destructive, so record the failure but leave the original in place
+        if settings is None:
+            loadSettings()
+        if settings is not None and not settings.move:
+            log.debug(f"Copy mode: leaving \"{item.name}\" in place")
+            return
+
+        # Move immediately (directory will be created in _moveItem if needed)
+        failDir = _getFailDir()
+        _moveItem(item, failDir, "book")
 
 def getSkips():
     """Get a copy of the skip list."""
-    return _skips.copy()
+    with _lock:
+        return _skips.copy()
 
 def getFails():
     """Get a copy of the fail list."""
-    return _fails.copy()
+    with _lock:
+        return _fails.copy()
 
 def getSkipCount():
     """Get the number of skipped books."""
-    return len(_skips)
+    with _lock:
+        return len(_skips)
 
 def getFailCount():
     """Get the number of failed books."""
-    return len(_fails)
+    with _lock:
+        return len(_fails)
 
 def clearSkips():
     """Clear the skip list (for testing/reset)."""
-    _skips.clear()
+    with _lock:
+        _skips.clear()
 
 def clearFails():
     """Clear the fail list (for testing/reset)."""
-    _fails.clear()
+    with _lock:
+        _fails.clear()
 
-def printSummary():
-    """Print a summary of all skipped and failed books at the end."""
-    if len(_skips) == 0 and len(_fails) == 0:
-        log.info("No books were skipped or failed.")
-        return
-    
-    log.info("=" * 60)
-    log.info("SKIP/FAIL SUMMARY")
-    log.info("=" * 60)
-    
-    if len(_skips) > 0:
-        log.info(f"\nSkipped books ({len(_skips)}):")
-        for item in _skips:
-            relPath = _getRelativePath(item)
-            log.info(f"  - {relPath}")
-    
-    if len(_fails) > 0:
-        log.info(f"\nFailed books ({len(_fails)}):")
-        for item in _fails:
-            relPath = _getRelativePath(item)
-            log.info(f"  - {relPath}")
-    
-    log.info("=" * 60)
+def getRelativePaths(items):
+    """Input-relative path strings for a list of skipped or failed items."""
+    return [_getRelativePath(item) for item in items]
+
+def reportSummary(dryRun=False, stopped=False, resumable=0):
+    """Close the run out. Each front end renders the skip/fail lists its own way."""
+    if settings is None:
+        loadSettings()
+    Reporter.runFinished(getRelativePaths(getSkips()), getRelativePaths(getFails()), dryRun, settings.output,
+                         stopped, resumable)

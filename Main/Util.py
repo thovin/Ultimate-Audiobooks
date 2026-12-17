@@ -1,7 +1,7 @@
 from Settings import getSettings
 from pathlib import Path
 import mutagen
-from mutagen import easymp4, mp3, mp4, flac
+from mutagen import easymp4, mp3, mp4, flac, oggopus, oggvorbis, asf
 import webbrowser
 import time
 import requests
@@ -10,17 +10,25 @@ import logging
 import pyperclip
 import subprocess
 import shutil
-import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape
 import os
 import psutil
 import platform
 import urllib.parse
 import re
 import json
-from BookStatus import skipBook, failBook
+import threading
+from BookStatus import skipBook
+import Reporter
+import Naming
+import Safety
+from Safety import RunAborted
 
 log = logging.getLogger(__name__)
 settings = None
+
+#threads each ffmpeg job may use; set per pool worker by the scheduler (0 leaves it to ffmpeg)
+ffmpegThreads = 0
 
 def loadSettings():
     global settings
@@ -43,18 +51,55 @@ class Metadata:
         self.series = ""
         self.seriesMulti = []
         self.volumeNumber = ""
-        self.bookPath = ""
+        self.bookPath = ""   #folder the book is written to, resolved from the --rename template
+        self.fileStem = ""   #filename (no extension) chosen by the template; conversion workers read it
+        self.renameMissing = []  #template placeholders that had no value for this book, so were left out of its name
 
 class Conversion:
     #instances are pickled to ProcessPoolExecutor workers, so hold only simple values (no mutagen objects)
-    def __init__(self, file, type, md):
+    def __init__(self, file, type, md, duration=-1, codec=None, label=None):
+        self.label = label        #how the book was announced, so a worker's step lines name it the same way
         self.file = file
         self.type = type
         self.md = md
+        self.duration = duration  #seconds of audio, so the worker can report conversion progress
+        self.codec = codec        #audio codec of an MP4-family source, probed by the parent; None otherwise
+
+
+#FLAC, Ogg Vorbis and Opus all keep Vorbis comments, so they share one set of tag branches below
+VORBIS_TYPES = (flac.FLAC, oggvorbis.OggVorbis, oggopus.OggOpus)
+
+#What the script can do with a file's tags, decided by what mutagen opened it as. WAV has no tags to
+#speak of, and WMA (ASF) is readable but not worth writing. Callers check these before reading or
+#writing, and tell the user why when they skip, rather than attempting it and logging an error.
+def canReadTags(track):
+    return isinstance(track, (mp3.EasyMP3, easymp4.EasyMP4, asf.ASF) + VORBIS_TYPES)
+
+
+def canWriteTags(track):
+    return isinstance(track, (mp3.EasyMP3, easymp4.EasyMP4) + VORBIS_TYPES)
+
+
+def _asfFirst(track, *keys):
+    #ASF keeps its own key names (Title, Author, ...) and wraps values in attribute objects
+    for key in keys:
+        values = track.get(key)
+        if values:
+            text = str(values[0]).strip()
+            if text:
+                return text
+    return ""
 
 
 def getTitle(track):
     log.debug("Extracting title from track")
+
+    if isinstance(track, asf.ASF):
+        return _asfFirst(track, 'Title', 'WM/AlbumTitle')
+
+    if not canReadTags(track):
+        log.debug("This file type carries no readable tags. Returning empty string")
+        return ""
 
     if isinstance(track, mp3.EasyMP3) or isinstance(track, easymp4.EasyMP4):
         if 'title' in track and track['title'] != "":
@@ -64,7 +109,8 @@ def getTitle(track):
         else:
             log.debug("No title found. Returning empty string")
             return ""
-    elif isinstance(track, flac.FLAC):
+    else:
+        #Vorbis comments (FLAC, Ogg Vorbis, Opus)
         if 'title' in track and track['title']:
             return track['title'][0]
         elif 'album' in track and track['album']:
@@ -73,13 +119,16 @@ def getTitle(track):
             log.debug("No title found. Returning empty string")
             return ""
 
-    else:
-        log.error("Track is not detected as MP3, MP4, M4A/B, or FLAC. Unable to get title")
-        return ""
-
 
 def getAuthor(track):
     log.debug("Extracting author from track")
+
+    if isinstance(track, asf.ASF):
+        return _asfFirst(track, 'Author', 'WM/AlbumArtist', 'WM/Composer')
+
+    if not canReadTags(track):
+        log.debug("This file type carries no readable tags. Returning empty string")
+        return ""
 
     if isinstance(track, mp3.EasyMP3) or isinstance(track, easymp4.EasyMP4):
         if 'artist' in track and track['artist'] != '':
@@ -93,7 +142,8 @@ def getAuthor(track):
         else:
             log.debug("No author found. Returning empty string")
             return ""
-    elif isinstance(track, flac.FLAC):
+    else:
+        #Vorbis comments (FLAC, Ogg Vorbis, Opus)
         if 'artist' in track and track['artist']:
             return track['artist'][0]
         elif 'composer' in track and track['composer']:
@@ -103,15 +153,11 @@ def getAuthor(track):
         else:
             log.debug("No author found. Returning empty string")
             return ""
-
-    else:
-        log.error("Track is not detected as MP3, MP4, M4A/B, or FLAC. Unable to get author")
-        return ""
     
     
 
 def GETpage(url):
-    log.info("GET page: " + url)
+    log.debug("GET page: " + url)
     headers = {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0'}
     timer = 2
     while True:
@@ -439,9 +485,13 @@ def open_url_cross_platform(url):
 
 
 #Optional override for how book URLs are obtained during fetch. A provider is a callable
-#(searchText, searchURL, file) -> URL string or "SKIP". The GUI installs its own; the CLI
-#defaults to watching the clipboard (ClipboardUrlProvider).
+#(searchText, searchURL, file, reason) -> URL string or "SKIP", where reason explains why the
+#previous link was rejected (None on the first attempt). The GUI installs its own; the CLI defaults
+#to watching the clipboard (ClipboardUrlProvider).
 urlProvider = None
+
+#what a provider returns when the run is being stopped rather than the book skipped
+STOP_FETCH = "\0STOP\0"
 
 def setUrlProvider(provider):
     global urlProvider
@@ -449,23 +499,23 @@ def setUrlProvider(provider):
 
 
 class ClipboardUrlProvider:
-    def __init__(self):
-        self.searchOpened = False
-
-    def __call__(self, searchText, searchURL, file):
+    def __call__(self, searchText, searchURL, file, reason=None):
         #reset the clipboard if it already holds a book link, so re-copying the same link registers as a change
         last = pyperclip.paste()
         if any(sub in last for sub in ("goodreads.com", "audible.com")):
             pyperclip.copy("Ultimate Audiobooks")
             last = "Ultimate Audiobooks"
 
-        if not self.searchOpened:
-            open_url_cross_platform(searchURL)
-            self.searchOpened = True
+        #re-open the search on a retry too: a stale browser tab with no explanation is the worst
+        #place to leave the user, and it matches what the GUI panel does
+        open_url_cross_platform(searchURL)
 
-        log.info("Waiting for URL (copy the book page link, or copy the word 'skip')...")
+        if reason:
+            print(reason)
+        print("Waiting for URL (copy the book page link, or copy the word 'skip')...")
         while True:
             time.sleep(1)
+            Safety.checkAbort()  #a stop request must not leave the run waiting on a clipboard nobody will touch
             curr = pyperclip.paste()
             if curr == last:
                 continue
@@ -474,20 +524,28 @@ class ClipboardUrlProvider:
             #any other clipboard activity is ignored, same as the original behavior
 
 
-def fetchMetadata(file, track) -> Metadata:
-    log.info("Fetching metadata")
+def fetchMetadata(file, track, searchText=None, skip=None) -> Metadata:
+    """Interactively fetch a book's metadata. file is the book (a file, or for a combined book its chapter
+    folder); track supplies tags to search with. searchText overrides the search when the caller knows
+    better than the tags do, e.g. for chapter folders that have not been merged yet. skip(item, reason) is how
+    a skipped book is recorded; the default moves it straight away, but a book whose chapters are being
+    merged in the background must wait for that to finish."""
+    if skip is None:
+        skip = lambda item, reason: skipBook(item, reason)
+    Reporter.bookStep(Reporter.STEP_FETCH, file.name)
     md = Metadata()
-    md.title = getTitle(track)
-    md.author = getAuthor(track)
+    if searchText is None:
+        md.title = getTitle(track)
+        md.author = getAuthor(track)
 
-    if md.title != "" and md.author != "":
-        searchText = md.title + " - " + md.author
-    elif md.title != "":
-        searchText = md.title
-    elif md.author != "":
-        searchText = md.author
-    else:
-        searchText = file.stem
+        if md.title != "" and md.author != "":
+            searchText = md.title + " - " + md.author
+        elif md.title != "":
+            searchText = md.title
+        elif md.author != "":
+            searchText = md.author
+        else:
+            searchText = file.name if file.is_dir() else file.stem
 
     # Construct search query with parentheses around site restrictions
     if settings.fetch == "audible":
@@ -507,11 +565,28 @@ def fetchMetadata(file, track) -> Metadata:
 
     provider = urlProvider if urlProvider is not None else ClipboardUrlProvider()
 
+    def reject(message):
+        #Report why the link was no good and hand the same message back to the provider, so the
+        #next prompt can explain itself instead of leaving the reason in a scrolling log.
+        Reporter.fetchFailed(message, file.name)
+        return message
+
+    reason = None
+
     while True:
-        candidate = provider(searchText, searchURL, file)
+        Safety.checkAbort()
+        Reporter.promptStarted(file.name, str(file))
+        try:
+            candidate = provider(searchText, searchURL, file, reason)
+        finally:
+            Reporter.promptFinished()
+        reason = None
+
+        if candidate == STOP_FETCH:
+            raise RunAborted()
 
         if candidate is None or candidate.strip().upper() == "SKIP":
-            skipBook(file, "User skipped during metadata fetch")
+            skip(file, "User skipped during metadata fetch")
             return None
 
         candidate = candidate.strip()
@@ -526,7 +601,7 @@ def fetchMetadata(file, track) -> Metadata:
                 # JSON for them (with a title and author), so they must be rejected by URL shape.
                 pathLower = parsed.path.lower()
                 if any(seg in pathLower for seg in ("/series/", "/author/", "/podcast/")):
-                    log.error("That looks like a series, author, or podcast page - not a book page. Please provide a specific book's page link, or skip this book.")
+                    reason = reject("That looks like a series, author, or podcast page - not a book page. Please provide a specific book's page link, or skip this book.")
                     continue
 
                 path_parts = [p for p in parsed.path.split('/') if p]
@@ -544,18 +619,19 @@ def fetchMetadata(file, track) -> Metadata:
                     if qsAsin and re.match(r'^[0-9A-Z]{10}$', qsAsin, re.IGNORECASE):
                         asin_match = qsAsin.upper()
                 if not asin_match:
-                    log.error("Unable to extract ASIN from Audible URL. Please provide a book page link, or skip this book.")
+                    reason = reject("Unable to extract ASIN from Audible URL. Please provide a book page link, or skip this book.")
                     continue
                 md.asin = asin_match
             except Exception:
-                log.exception("Error parsing Audible URL")
+                log.debug("Error parsing Audible URL", exc_info=True)
+                reason = reject("Could not read that Audible URL. Please provide a book page link, or skip this book.")
                 continue
 
             paramRequest = "?response_groups=contributors,product_attrs,product_desc,product_extended_attrs,series"
             targetUrl = f"https://api.audible.com/1.0/catalog/products/{md.asin}" + paramRequest
             page = GETpage(targetUrl)
             if page is None or not getattr(page, "ok", False):
-                log.error("Audible API request failed. Please provide a valid book page link, or skip this book.")
+                reason = reject("Audible API request failed. Please provide a valid book page link, or skip this book.")
                 continue
 
             try:
@@ -566,11 +642,11 @@ def fetchMetadata(file, track) -> Metadata:
                 parseAudibleMd(product, md)
 
                 if not md.title or not md.author:
-                    log.error("Audible link did not yield both title and author. Please provide a valid book page link, or skip this book.")
+                    reason = reject("Audible link did not yield both title and author. Please provide a valid book page link, or skip this book.")
                     continue
                 break
-            except (json.JSONDecodeError, KeyError): #TODO this randomly started letting me copy the link for he who fights with monsters series. Did they change their API to send valid JSON for series? If so, maybe check the URL for /series instead of /p or whatever they use?
-                log.error("Error reading Audible API. Perhaps this is a series/podcast or invalid link? Provide a book page link, or skip this book.")
+            except (json.JSONDecodeError, KeyError):
+                reason = reject("Error reading Audible API. Perhaps this is a series/podcast or invalid link? Provide a book page link, or skip this book.")
                 continue
 
 
@@ -579,29 +655,33 @@ def fetchMetadata(file, track) -> Metadata:
             log.debug("Goodreads URL captured: " + candidate)
             page = GETpage(candidate)
             if page is None:
-                log.error("Goodreads page request failed. Please provide a valid book page link, or skip this book.")
+                reason = reject("Goodreads page request failed. Please provide a valid book page link, or skip this book.")
                 continue
             soup = BeautifulSoup(page.text, 'html.parser')
             parseGoodreadsMd(soup, md)
             # Safety net: ensure required fields present
             if not md.title or not md.author:
-                log.error("Goodreads link did not yield both title and author. Please provide a valid book page link, or skip this book.")
+                reason = reject("Goodreads link did not yield both title and author. Please provide a valid book page link, or skip this book.")
                 continue
             break
 
         else:
-            log.error("Link not recognized as an Audible or Goodreads book page. Try again, or skip this book.")
+            reason = reject("Link not recognized as an Audible or Goodreads book page. Try again, or skip this book.")
             continue
 
     return md
 
 
 
-AUDIO_EXTENSIONS = {'.m4a', '.m4b', '.mp3', '.mp4', '.flac'}  #TODO consider .wma, .wav support
+#Formats that are always re-encoded to AAC. MP3 is handled on its own branch in convertToM4B and the
+#MP4 family is probed first, since an MP4 container may already hold AAC/ALAC and need no encoding.
+ALWAYS_TRANSCODE_TYPES = {'.flac', '.opus', '.ogg', '.oga', '.wav', '.wma'}
+AUDIO_EXTENSIONS = {'.m4a', '.m4b', '.mp3', '.mp4'} | ALWAYS_TRANSCODE_TYPES
 
 def getAudioFiles(folderPath, batch = -1, recurse = False):
     globber = folderPath.rglob if recurse else folderPath.glob
-    files = [f for f in globber('*') if f.is_file() and f.suffix.lower() in AUDIO_EXTENSIONS]
+    files = [f for f in globber('*') if f.is_file() and f.suffix.lower() in AUDIO_EXTENSIONS
+             and not Safety.isPartial(f)]  #a leftover partial from a crashed run is not a book
 
     if batch == -1 or len(files) < batch:
         return files
@@ -609,108 +689,293 @@ def getAudioFiles(folderPath, batch = -1, recurse = False):
         return files[:batch]
 
 
-def convertToM4B(file, type, md, settings): #This is run parallel through ProcessPoolExecutor, which limits access to globals
-    #When copying we create the new file in destination, otherwise the new file will be copied and there will be an extra original
-    #When moving we convert in place and allow the move to be handled in EOF processing
-    #Returns the converted file's path, or None on failure
-    file = Path(file)  # Ensure file is a Path object (may be string after ProcessPoolExecutor pickling)
-    originalFile = file
-    log.info("Converting " + file.name + " to M4B")
-
-    #apparently ffmpeg can't process special characters on input, but has no problem outputting them? So setting newPath with specials here works just fine.
-    if md.title:
-        # newPath = Path(md.bookPath + "/" + md.title + ".mp4")   #TODO (rename) temp change to title while working on rename
-        newPath = Path(md.bookPath + "/" + re.sub(r'[<>"|?’:,*\']', '', md.title) + ".mp4")   #TODO (rename) temp change to title while working on rename
-    else:
-        # newPath = Path(md.bookPath + "/" + file.stem + ".mp4")   #TODO (rename) temp change to title while working on rename
-        newPath = Path(md.bookPath + "/" + re.sub(r'[<>"|?’:,*\']', '', file.stem) + ".mp4")   #TODO (rename) temp change to title while working on rename
-
-    tempPath = newPath
-    newPath = getUniquePath(newPath.with_suffix(".m4b").name, newPath.parent)
-
-    if settings.move:
-        file = sanitizeFile(file)
-    else:
-        folder, filename = os.path.split(str(file))
-        copyFile = shutil.copy(str(file), os.path.join(folder, f"COPY{filename}"))
-        file = sanitizeFile(copyFile)
-
-    cmd = ['ffmpeg',
-           '-nostdin',  #never prompt on stdin (a prompt would deadlock ProcessPoolExecutor workers)
-           '-y',        #overwrite leftover temp output from a previous crashed run
-           '-i', str(file),  #input file (convert Path to string for subprocess)
-           '-codec', 'copy', #copy audio streams instead of re-encoding
-           '-vn',   #disable video
-           # '-hide_banner', #suppress verbose progress output. Changes to the log level may make this redundant.
-           # '-loglevel', 'error',
-           '-loglevel', 'warning',
-           '-stats',    #adds back the progress bar loglevel hides
-           str(tempPath)]  #convert Path to string for subprocess
-
-
-    def conversionFailed():
-        nonlocal file
-        if not settings.move:
-            #remove the working copy; the untouched original is what should be reported/moved
-            file.unlink(missing_ok=True)
-            file = originalFile
-        failBook(file, "Conversion failed")
+def getAudioCodec(file):
+    #Returns the lowercased audio codec name (e.g. 'aac', 'mp3'), or None if ffprobe fails / no audio stream found
+    try:
+        result = subprocess.run(
+            ['ffprobe', '-v', 'error', '-select_streams', 'a:0',
+             '-show_entries', 'stream=codec_name',
+             '-of', 'default=noprint_wrappers=1:nokey=1', str(file)],
+            capture_output=True, text=True, check=True)
+        codec = result.stdout.strip().lower()
+        return codec if codec else None
+    except subprocess.CalledProcessError:
         return None
 
-    if type == '.mp3':
-        log.debug("Converting MP3 to M4B")
-        try:
-            subprocess.run(cmd, check=True)
 
-            file.unlink() #if not settings.move, a copy is created which this deletes. Nondestructive.
-            return tempPath.rename(newPath)
+def getDuration(file):
+    #Seconds of audio, or -1 when it can't be read. Used as the denominator for conversion progress.
+    try:
+        track = mutagen.File(file)
+        return float(track.info.length) if track is not None else -1
+    except Exception:
+        log.debug("Could not read duration of " + str(file), exc_info=True)
+        return -1
 
-        except subprocess.CalledProcessError as e:
-            return conversionFailed()
 
-    elif type == '.mp4' or type == '.m4a':
-        log.debug("Moving MP4/M4A audio into M4B container")
-        #already an MP4 container; a rename is all that's needed. shutil.move handles cross-device paths.
-        return Path(shutil.move(str(file), str(newPath))) #if not settings.move, a copy is created which this moves. Nondestructive.
+#ffmpeg's -progress stream is plain key=value lines
+_PROGRESS_LINE = re.compile(r'^([a-z_]+)=(.*)$')
 
-    elif type == '.flac':
-        log.debug("Converting FLAC to M4B")
-        cmd_flac = ['ffmpeg',
-                    '-nostdin',  #never prompt on stdin (a prompt would deadlock ProcessPoolExecutor workers)
-                    '-y',        #overwrite leftover temp output from a previous crashed run
-                    '-i', str(file),
-                    '-c:a', 'aac',  #transcode to AAC (FLAC can't be stream-copied into MP4 container)
-                    '-q:a', '3',  #VBR quality ~128-160kbps
-                    '-vn',  #disable video
-                    '-hide_banner',  #suppress version/build info header
-                    '-loglevel', 'error',
-                    '-stats',  #adds back the progress bar loglevel hides
-                    str(tempPath)]
-        try:
-            subprocess.run(cmd_flac, check=True)
-            file.unlink()
-            return tempPath.rename(newPath)
-        except subprocess.CalledProcessError as e:
-            return conversionFailed()
+#appended to every ffmpeg command: machine-readable progress on stdout, no CR status line
+FFMPEG_PROGRESS_ARGS = ['-progress', 'pipe:1', '-nostats']
 
-    else:
-        log.error(f"Unsupported type {type} for conversion of {file.name}")
-        return conversionFailed()
+
+def _dieWithParent():
+    #Linux: have the kernel kill this ffmpeg if the worker that started it is killed, so a dead worker
+    #cannot leave an encode running unseen (its retry would otherwise race it for the CPU)
+    try:
+        import ctypes, signal
+        ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGKILL)  #PR_SET_PDEATHSIG
+    except Exception:
+        pass
+
+
+def runFfmpeg(cmd, step, label, totalSeconds=-1):
+    """Run ffmpeg, turning its -progress output into StepProgress events. Returns True on success.
+
+    cmd must contain FFMPEG_PROGRESS_ARGS. stderr is folded into stdout so ffmpeg's own messages
+    cannot fill a second pipe and deadlock the read loop; lines that are not key=value progress
+    pairs are collected and logged as warnings once the process exits."""
+    messages = []
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                preexec_fn=_dieWithParent if platform.system() == 'Linux' else None)
+    except FileNotFoundError:
+        log.error("ffmpeg not found. Install ffmpeg and make sure it is on PATH.")
+        return False
+
+    for line in proc.stdout:
+        line = line.strip()
+        if not line:
+            continue
+        match = _PROGRESS_LINE.match(line)
+        if not match:
+            messages.append(line)
+            continue
+        if totalSeconds <= 0:
+            continue
+
+        key, value = match.group(1), match.group(2)
+        if key == 'out_time_us':
+            try:
+                done = int(value) / 1_000_000
+            except ValueError:
+                continue  #ffmpeg reports N/A before the first frame is written
+            Reporter.stepProgress(step, label, min(done, totalSeconds), totalSeconds)
+        elif key == 'progress' and value == 'end':
+            Reporter.stepProgress(step, label, totalSeconds, totalSeconds)
+
+    proc.stdout.close()
+    proc.wait()
+
+    for message in messages:
+        log.warning("ffmpeg: " + message)
+
+    return proc.returncode == 0
+
+
+class ConversionError(Exception):
+    """A conversion that did not produce a book. source is the original file."""
+    def __init__(self, source):
+        super().__init__(f"Conversion failed: {source}")
+        self.source = Path(source)
+
+
+def tagFile(path, md):
+    """Write md's tags into the file at path. Raises on any failure, so a caller working on a partial copy
+    discards it instead of committing a book whose tags did not land."""
+    track = mutagen.File(path, easy=True)
+    if track is None:
+        raise OSError(f"{Path(path).name} could not be reopened to write its tags")
+    cleanMetadata(track, md)
+
+
+def _aacCommand(source, target, loglevel):
+    cmd = ['ffmpeg',
+           '-nostdin',  #never prompt on stdin (a prompt would deadlock ProcessPoolExecutor workers)
+           '-y',        #the target is this job's own partial, so a leftover from a retried job is fine to replace
+           '-i', 'file:' + str(source),  #file: keeps a name like "a:b.mp3" or "-x.mp3" from being read as a protocol or option
+           '-c:a', 'aac', '-q:a', '3',  #transcode to AAC (MP3-in-MP4 is nonstandard; Apple's AVFoundation won't decode it)
+           '-vn',   #disable video
+           '-hide_banner',  #suppress version/build info header
+           '-loglevel', loglevel]
+    if ffmpegThreads > 0:
+        cmd += ['-threads', str(ffmpegThreads)]
+    return cmd + [*FFMPEG_PROGRESS_ARGS, 'file:' + str(target)]
+
+
+def convertToM4B(file, type, md, settings, duration=-1, codec=None, label=None):
+    """Convert one book to an .m4b at its claimed destination. Runs in a pool worker.
+
+    The output is built as a hidden partial beside the destination, checked, tagged if --clean asks (the
+    tags go on the partial, never on the original), and only then renamed into place. In move mode the
+    source is deleted last, after the output is in place. Raises ConversionError on any failure, leaving
+    the source exactly where it was; the parent marks the book failed from that (workers must not touch
+    the skip/fail bookkeeping, whose module state is empty in a worker)."""
+    file = Path(file)  # may be a string after ProcessPoolExecutor pickling
+    label = label or file.name
+    Reporter.bookStep(Reporter.STEP_CONVERT, label)
+
+    #the name comes from the --rename template (see Naming.resolve), chosen and claimed in the parent so
+    #concurrent workers can't be handed the same one
+    stem = md.fileStem or Naming.sanitizeName(file.stem)
+    final = Path(md.bookPath) / (stem + ".m4b")
+    partial = Safety.partialFor(final, suffix=".mp4")  #ffmpeg picks the container from the extension
+    final.parent.mkdir(parents=True, exist_ok=True)
+    partial.unlink(missing_ok=True)  #a retried job starts clean
+
+    wantTags = bool(settings.fetch and settings.clean)
+
+    try:
+        if type in ('.mp4', '.m4a', '.m4b') and (codec or getAudioCodec(file)) in ('aac', 'alac'):
+            #already an MP4 container with Apple-compatible audio: no encode, just place it (and tag the copy)
+            log.debug("Placing MP4/M4A/M4B audio as M4B")
+            return Safety.placeFile(file, final, settings.move, tag=(lambda p: tagFile(p, md)) if wantTags else None)
+
+        if type == '.mp3':
+            log.debug("Converting MP3 to M4B")
+            loglevel = 'warning'
+        elif type in ('.mp4', '.m4a', '.m4b'):
+            log.debug("Transcoding non-AAC/ALAC audio to AAC for M4B compatibility")
+            loglevel = 'error'
+        elif type in ALWAYS_TRANSCODE_TYPES:
+            log.debug(f"Converting {type} to M4B")
+            loglevel = 'error'
+        else:
+            log.error(f"Unsupported type {type} for conversion of {file.name}")
+            raise ConversionError(file)
+
+        expected = Safety.probeDuration(file)
+        if duration <= 0:
+            duration = expected if expected else getDuration(file)
+
+        if not runFfmpeg(_aacCommand(file, partial, loglevel), Reporter.STEP_CONVERT, label, duration):
+            raise ConversionError(file)
+        if not Safety.verifyOutput(partial, expected or -1):
+            log.error(f"Converted output for {file.name} did not verify (missing, empty or the wrong length)")
+            raise ConversionError(file)
+        if wantTags:
+            tagFile(partial, md)
+        Safety.commit(partial, final)
+    except ConversionError:
+        partial.unlink(missing_ok=True)
+        raise
+    except Exception:
+        log.error(f"Error converting {file.name}", exc_info=True)
+        partial.unlink(missing_ok=True)
+        raise ConversionError(file) from None
+
+    if settings.move:
+        file.unlink(missing_ok=True)  #only now that the output is in place
+    return final
+
+
+def placeBook(file, final, md, settings, label=None):
+    """Copy or move one book (no conversion) to its claimed destination, whole or not at all. Runs in a
+    pool worker. Tags, when --clean asks, go on the copy; the original is never rewritten."""
+    file = Path(file)
+    Reporter.bookStep(Reporter.STEP_MOVE if settings.move else Reporter.STEP_COPY, label or file.name, str(Path(final).parent))
+    wantTags = bool(settings.fetch and settings.clean)
+    return Safety.placeFile(file, final, settings.move, tag=(lambda p: tagFile(p, md)) if wantTags else None)
+
+
+def registerCustomKeys(track):
+    #The non-standard tags this script writes (see cleanMetadata) have to be registered before the easy
+    #interface will read or write them. Registering is idempotent.
+    if isinstance(track, mp3.EasyMP3):
+        # RegisterTXXXKey maps an easy key name to a TXXX frame description (it does not write values).
+        for key in ('description', 'subtitle', 'isbn', 'publisher', 'series_index', 'author'):
+            track.ID3.RegisterTXXXKey(key, key)
+    elif isinstance(track, easymp4.EasyMP4):
+        #MP4 atom names use the copyright sign prefix (\xa9), not '@'
+        track.RegisterTextKey('narrator', '\xa9nrt')
+        track.RegisterTextKey('author', '\xa9aut')
+        for key in ('publisher', 'isbn', 'asin', 'series', 'series_index'):
+            track.MP4Tags.RegisterFreeformKey(key, key, 'com.UltimateAudiobooks')
+
+
+def _tagValues(track, key):
+    #non-empty text values of one easy tag; empty for a key the format doesn't have
+    try:
+        values = track.get(key)
+    except Exception:
+        return []
+    return [str(v).strip() for v in (values or []) if str(v).strip()]
+
+
+def readTags(track):
+    """Whatever the file's own tags say about the book, as a Metadata. Empty fields for what isn't there.
+
+    Deliberately strict: a wrong name in a path is worse than a missing one. Third-party audiobook tags use
+    artist/album for author, narrator, book or series inconsistently, so those are not trusted. This script's
+    own tags (cleanMetadata) are unambiguous, and so are title, composer and album artist."""
+    md = Metadata()
+    if not canReadTags(track):
+        return md
+
+    if isinstance(track, asf.ASF):
+        md.title = _asfFirst(track, 'Title')
+        md.author = _asfFirst(track, 'WM/Composer', 'WM/AlbumArtist')
+        md.authors = [md.author] if md.author else []
+        return md
+
+    registerCustomKeys(track)
+    first = lambda key: (_tagValues(track, key) or [""])[0]
+
+    md.title = first('title')
+    md.subtitle = first('subtitle')
+    md.summary = first('description')
+    md.publisher = first('publisher')
+    md.isbn = first('isbn')
+    md.asin = first('asin')
+    md.genres = _tagValues(track, 'genre')
+    year = re.search(r'\d{4}', first('date'))
+    md.publishYear = year.group(0) if year else ""
+
+    md.authors = _tagValues(track, 'author') or _tagValues(track, 'composer') or _tagValues(track, 'albumartist')
+    md.author = md.authors[0] if md.authors else ""
+
+    md.narrators = _tagValues(track, 'narrator')
+    md.volumeNumber = first('series_index')
+    md.series = first('series') or first('grouping')
+    if isinstance(track, mp3.EasyMP3) and _tagValues(track, 'author'):
+        #written by cleanMetadata: artist holds the narrators and album the series
+        md.narrators = md.narrators or _tagValues(track, 'artist')
+        md.series = md.series or first('album')
+    md.narrator = md.narrators[0] if md.narrators else ""
+    if not md.series:
+        md.volumeNumber = ""  #a volume with no series means nothing, and would pair wrongly with a fetched series
+    return md
+
+
+#fields that describe one thing and so must be replaced together
+_MERGE_GROUPS = (("author", "authors"), ("narrator", "narrators"), ("series", "seriesMulti", "volumeNumber"))
+
+
+def mergeMetadata(base, fetched):
+    """base (read from tags) overridden by fetched wherever fetched has something. Related fields move as a
+    group, so a fetched series never ends up paired with a volume number left over from the tags."""
+    grouped = {name for group in _MERGE_GROUPS for name in group}
+    for name, value in vars(fetched).items():
+        if value and name not in grouped:
+            setattr(base, name, value)
+    for group in _MERGE_GROUPS:
+        if any(getattr(fetched, name) for name in group):
+            for name in group:
+                setattr(base, name, getattr(fetched, name))
+    return base
 
 
 def cleanMetadata(track, md):
-    log.info("Cleaning file metadata")
+    if not canWriteTags(track):
+        #callers announce this to the user (see tagNotes); nothing to attempt, so nothing to report here
+        log.debug("File type has no writable tags. Skipping tag step")
+        return
+    Reporter.bookStep(Reporter.STEP_TAG, md.title or Path(track.filename).name)
     if isinstance(track, mp3.EasyMP3):
         log.debug("Cleaning easymp3 metadata")
 
-        # RegisterTXXXKey maps an easy key name to a TXXX frame description (it does not write values).
-        # Register the custom keys once, then assign values through the easy interface below.
-        track.ID3.RegisterTXXXKey('description', 'description')
-        track.ID3.RegisterTXXXKey('subtitle', 'subtitle')
-        track.ID3.RegisterTXXXKey('isbn', 'isbn')
-        track.ID3.RegisterTXXXKey('publisher', 'publisher')
-        track.ID3.RegisterTXXXKey('series_index', 'series_index')
-        track.ID3.RegisterTXXXKey('author', 'author')
+        registerCustomKeys(track)
 
         track.delete()
         track['title'] = md.title
@@ -743,19 +1008,7 @@ def cleanMetadata(track, md):
 
     elif isinstance(track, easymp4.EasyMP4):
         log.debug("Cleaning easymp4 metadata")
-        #MP4 atom names use the copyright sign prefix (\xa9), not '@'
-        track.RegisterTextKey('narrator', '\xa9nrt')
-        track.RegisterTextKey('author', '\xa9aut')
-        # track.MP4Tags.RegisterFreeformKey('publisher', "----:com.thovin.publisher")
-        track.MP4Tags.RegisterFreeformKey('publisher', "publisher", 'com.UltimateAudiobooks')
-        # track.MP4Tags.RegisterFreeformKey('isbn', "----:com.thovin.isbn")
-        track.MP4Tags.RegisterFreeformKey('isbn', "isbn", 'com.UltimateAudiobooks')
-        # track.MP4Tags.RegisterFreeformKey('asin', "----:com.thovin.asin")
-        track.MP4Tags.RegisterFreeformKey('asin', "asin", 'com.UltimateAudiobooks')
-        # track.MP4Tags.RegisterFreeformKey('series', "----:com.thovin.series")
-        track.MP4Tags.RegisterFreeformKey('series', "series", 'com.UltimateAudiobooks')
-        # track.MP4Tags.RegisterFreeformKey('series_index', "----:com.thovin.series_index")
-        track.MP4Tags.RegisterFreeformKey('series_index', "series_index", "com.UltimateAudiobooks")
+        registerCustomKeys(track)
 
         track.delete()
         track['title'] = md.title
@@ -783,8 +1036,8 @@ def cleanMetadata(track, md):
         if md.volumeNumber:
             track['series_index'] = md.volumeNumber
 
-    elif isinstance(track, flac.FLAC):
-        log.debug("Cleaning FLAC metadata")
+    elif isinstance(track, VORBIS_TYPES):
+        log.debug("Cleaning Vorbis comment metadata")
         if track.tags:
             track.tags.clear()
         else:
@@ -824,83 +1077,140 @@ def cleanMetadata(track, md):
         if md.volumeNumber:
             track['series_index'] = [str(md.volumeNumber)]
 
-    else:
-        log.error("Audio file not detected as MP3, MP4, M4A/B, or FLAC. Unable to clean metadata.")
+    track.save()
+    log.debug("Metadata cleaned")
+
+def buildOpf(md):
+    #Audiobookshelf's OPF reader (server/utils/parsers/parseOpfMetadata.js) is the compatibility target, and it is
+    #picky: dc:* elements for title/subtitle/creator/publisher/date/identifier/description/subject, role and scheme
+    #read through the first xmlns: prefix it finds (defaulting to opf), narrators as dc:creator opf:role="nrt", and
+    #series only as calibre:series / calibre:series_index metas. Anything else is silently ignored, so the XML is
+    #assembled by hand: ElementTree reorders and renames namespace prefixes, which breaks that prefix detection.
+    def clean(value):
+        return "" if value is None else str(value).strip()
+
+    def element(tag, value, attrs=""):
+        value = clean(value)
+        return f"    <{tag}{attrs}>{escape(value)}</{tag}>" if value else None
+
+    def meta(name, value):
+        value = clean(value)
+        return f'    <meta name="{name}" content="{escape(value, {chr(34): "&quot;"})}"/>' if value else None
+
+    authors = [clean(a) for a in md.authors] if md.authors else [clean(md.author)]
+    narrators = [clean(n) for n in md.narrators] if md.narrators else [clean(md.narrator)]
+    #the package must name one of its identifiers, so prefer the ASIN (what Audiobookshelf matches on) over the ISBN
+    idAttr = ' id="BookId"'
+    asinAttr, isbnAttr = (idAttr, "") if clean(md.asin) else ("", idAttr)
+
+    lines = [
+        element("dc:title", md.title),
+        element("dc:subtitle", md.subtitle),
+        *[element("dc:creator", a, ' opf:role="aut"') for a in authors],
+        *[element("dc:creator", n, ' opf:role="nrt"') for n in narrators],
+        element("dc:publisher", md.publisher),
+        element("dc:date", md.publishYear),
+        element("dc:description", md.summary),
+        *[element("dc:subject", g) for g in (md.genres or [])],
+        element("dc:identifier", md.asin, f'{asinAttr} opf:scheme="ASIN"'),
+        element("dc:identifier", md.isbn, f'{isbnAttr} opf:scheme="ISBN"'),
+        meta("calibre:series", md.series),
+        meta("calibre:series_index", md.volumeNumber) if clean(md.series) else None,
+    ]
+    body = "\n".join(line for line in lines if line)
+    uniqueId = ' unique-identifier="BookId"' if clean(md.asin) or clean(md.isbn) else ""
+
+    #xmlns:opf is declared first on purpose: the reader takes the first xmlns: prefix it finds as the one for role/scheme
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        f'<package xmlns="http://www.idpf.org/2007/opf" xmlns:opf="http://www.idpf.org/2007/opf" '
+        f'xmlns:dc="http://purl.org/dc/elements/1.1/" version="2.0"{uniqueId}>\n'
+        '  <metadata>\n'
+        f'{body}\n'
+        '  </metadata>\n'
+        '</package>\n'
+    )
+
+
+def buildInfoText(md):
+    #The format is Audiobookshelf's .nfo reader (server/utils/parsers/parseNfoMetadata.js), which is also what its docs
+    #show: one case-insensitive "Label: value" line per field, split at the first colon, then a "Book Description"
+    #heading (underlined with ===) followed by the description running to the end of the file. The labels have to be
+    #the ones it knows: "Series Name" and "Position in Series" (not "Series"/"Volume"), "Release Date" for the year.
+    #There is no wider audiobook .nfo standard (Kodi/Jellyfin's .nfo is a different, XML schema), so this is a
+    #human-readable text file shaped for that one reader; the OPF is the portable sidecar.
+    def clean(value):
+        return "" if value is None else str(value).strip()
+
+    authors = [clean(a) for a in md.authors] if md.authors else [clean(md.author)]
+    narrators = [clean(n) for n in md.narrators] if md.narrators else [clean(md.narrator)]
+    hasSeries = bool(clean(md.series))
+    fields = [
+        ("Title", md.title),
+        ("Author", ", ".join(a for a in authors if a)),
+        ("Narrator", ", ".join(n for n in narrators if n)),
+        ("Series Name", md.series),
+        ("Position in Series", md.volumeNumber if hasSeries else ""),
+        ("Genre", ", ".join(clean(g) for g in (md.genres or []) if clean(g))),
+        ("Release Date", md.publishYear),
+        ("Publisher", md.publisher),
+        ("ISBN", md.isbn),
+        ("ASIN", md.asin),
+    ]
+    lines = [f"{key}: {clean(value)}" for key, value in fields if clean(value)]
+    #the reader derives a subtitle by splitting the title at ": ", so a separate subtitle goes into the title line
+    if clean(md.subtitle) and lines and lines[0].startswith("Title: "):
+        lines[0] += f": {clean(md.subtitle)}"
+    if clean(md.summary):
+        lines += ["", "Book Description", "================", clean(md.summary)]
+    return "\n".join(lines) + "\n"
+
+
+def _writeSidecar(md, fileName, build, label):
+    path = Path(md.bookPath) / fileName
+    if path.exists() and not settings.force:
+        log.debug(f"{path} already exists; skipping (use --force to overwrite)")
         return
 
-    log.debug("Metadata cleaned")
-    track.save()
+    Reporter.bookStep(Reporter.STEP_SIDECAR, md.title)
+    log.debug(f"Write {label} file")
+    path.write_text(build(md), encoding="utf-8")
 
-#TODO Either the template or some part of writing into the opf results in some bad fields
+
 def createOpf(md):
-    log.info("Creating OPF")
-    dcLink = "{http://purl.org/dc/elements/1.1/}"
-    package = ET.Element("package", version="3.0", xmlns="http://www.idpf.org/2007/opf", unique_identifier="BookId")
-    metadata = ET.SubElement(package, "metadata", nsmap={'dc' : dcLink})
+    _writeSidecar(md, "metadata.opf", buildOpf, "OPF")
 
-    # Authors: write multiple creators when available; keep first as primary
-    if hasattr(md, 'authors') and md.authors:
-        for name in md.authors:
-            a_el = ET.SubElement(metadata, f"{dcLink}creator", attrib={ET.QName(dcLink, "role"): "aut"})
-            a_el.text = name
+
+def createInfoText(md):
+    _writeSidecar(md, "metadata.nfo", buildInfoText, "infotext")
+
+
+def createSidecar(md):
+    #the one entry point for --create; settings.create is "OPF" or "INFOTEXT"
+    if settings.create == "INFOTEXT":
+        createInfoText(md)
     else:
-        author = ET.SubElement(metadata, f"{dcLink}creator", attrib={ET.QName(dcLink, "role"): "aut"})
-        author.text = md.author
-
-    title = ET.SubElement(metadata, f"{dcLink}title")
-    title.text = md.title
-
-    summary = ET.SubElement(metadata, f"{dcLink}description")
-    summary.text = md.summary
-
-    # Genres as dc:subject entries (multiple allowed)
-    if hasattr(md, 'genres') and md.genres:
-        for g in md.genres:
-            subject = ET.SubElement(metadata, f"{dcLink}subject")
-            subject.text = g
-
-    # subtitle = ET.SubElement(metadata, f"{dcLink}subtitle")
-    # subtitle.text = md.subtitle
-
-    narrator = ET.SubElement(metadata, f"{dcLink}contributor", attrib={ET.QName(dcLink, "role"): "nrt"})
-    narrator.text = md.narrator
-
-    publisher = ET.SubElement(metadata, f"{dcLink}publisher")
-    publisher.text = md.publisher
-
-    publishYear = ET.SubElement(metadata, f"{dcLink}date")
-    publishYear.text = md.publishYear
-
-    isbn = ET.SubElement(metadata, f"{dcLink}identifier", attrib={ET.QName(dcLink, "scheme"): "ISBN"})
-    isbn.text = md.isbn
-
-    asin = ET.SubElement(metadata, f"{dcLink}identifier", attrib={ET.QName(dcLink, "scheme"): "ASIN"})
-    asin.text = md.asin
-
-    series = ET.SubElement(metadata, f"{dcLink}meta", attrib={"property" : "belongs-to-collection", "id" : "series-id"})
-    series.text = md.series
-
-    volumeNumber = ET.SubElement(metadata, f"{dcLink}meta", attrib={"refines" : "#series-id", "property" : "group-position"})
-    volumeNumber.text = md.volumeNumber
+        createOpf(md)
 
 
-    tree = ET.ElementTree(package)
-    with open (md.bookPath + "/metadata.opf", "wb") as outFile:
-        log.debug("Write OPF file")
-        tree.write(outFile, xml_declaration=True, encoding="utf-8", method="xml")
-            
+#Destinations handed out this run but not yet on disk (queued conversions), so two books that a
+#template maps to the same name get distinct paths. Cleared when a run starts.
+claimedPaths = set()
+_claimLock = threading.Lock()  #the check and the claim must be one step once more than one thread plans books
 
 
-
-def getUniquePath(fileName, outpath):
+def getUniquePath(fileName, outpath, claim=False):
+    #claim=True reserves the result for this run; only the parent process, which sees every book, should claim
     counter = 1
-    #TODO (rename) temp change while working on rename
     type = Path(fileName).suffix
-    currPath = Path(outpath) / fileName
-    while os.path.exists(currPath):
-        currPath = Path(outpath) / Path(str(Path(fileName).stem) + " - " + str(counter) + type)
-        counter += 1
+    with _claimLock:
+        currPath = Path(outpath) / fileName
+        while os.path.exists(currPath) or currPath in claimedPaths:
+            currPath = Path(outpath) / Path(str(Path(fileName).stem) + " - " + str(counter) + type)
+            counter += 1
 
+        if claim:
+            claimedPaths.add(currPath)
     return currPath
 
 
@@ -909,7 +1219,9 @@ def calculateWorkerCount():
     numCores = os.cpu_count()
     availableMemory = psutil.virtual_memory().available / (1024 ** 3)   #converts to Gb
 
-    return numCores / 2 if numCores / 2 < availableMemory - 2 else availableMemory - 2
+    #ffmpeg's native AAC encoder is single-threaded, so one job saturates about one core; leave a core
+    #free for the parent process and the desktop. An audio transcode needs well under 0.25 GB.
+    return min(numCores - 1, availableMemory / 0.25)
 
 def sanitizeFile(file):
     file = Path(file)  # Ensure file is a Path object (may be string after ProcessPoolExecutor pickling)
@@ -925,7 +1237,7 @@ def sanitizeFile(file):
     for og, new in subs.items():
         name = name.replace(og, new)
 
-    name = re.sub(r'[<>"|?’:,*\']', '', name)
+    name = Naming.ILLEGAL_CHARS.sub('', name)
     # name = re.sub(r'[^\x00-\x7F]+', '', name) #non-ASCII characters, in case they end up being trouble
 
     newParent = re.sub(r'[<>"|?’,*\']', '', parent) #since this is a dir path, no colons allowed
