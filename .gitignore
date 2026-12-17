@@ -9,3 +9,4 @@ settings.json
 .vscode/
 Main/gui_state.json
 Main/logs/
+Main/runs/

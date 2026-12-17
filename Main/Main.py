@@ -6,9 +6,12 @@ import Util
 import Processing
 import FileMerger
 import BookStatus
+import Recovery
+import Safety
 import logging as log
 from pathlib import Path
 import sys
+import signal
 
 '''
 DEBUG
@@ -92,21 +95,28 @@ def settingsSummary(s):
     return {key: getattr(s, key) for key in _SUMMARY_KEYS if hasattr(s, key)}
 
 
-def main(args):
-    #Yes, I know this approach isn't super elegant. Feel free to recommend an alternative that isn't more of a pain in the ass like a config file.
+def applySettings(newSettings):
+    """Make a Settings object the one every module works from. Also used by Recovery, which finishes an
+    interrupted run under that run's own settings and then puts the current ones back."""
     global settings
-    settings = Settings.Settings(args)
-    Settings.setSettings(settings)
+    settings = newSettings
+    Settings.setSettings(newSettings)
     Util.loadSettings()
     Processing.loadSettings()
     FileMerger.loadSettings()
     BookStatus.loadSettings()
+
+
+def main(args):
+    #Yes, I know this approach isn't super elegant. Feel free to recommend an alternative that isn't more of a pain in the ass like a config file.
+    applySettings(Settings.Settings(args))
 
     Reporter.runStarted(Settings.modeName(settings), -1, settingsSummary(settings))
 
     if not settings.dryRun:
         log.debug("Creating output directory if not exists: " + settings.output)
         Path(settings.output).mkdir(parents = True, exist_ok = True)
+        Recovery.check(settings, applySettings)   #finish, clear or step around what an earlier run left behind
     processBooks()
 
 
@@ -115,25 +125,38 @@ def processBooks():
 
     #recursive modes are enforced as mutually exclusive by argparse, and validated in Settings
     if settings.recurseFetch:
-        Processing.recursivelyFetchBatch()
+        outcome = Processing.recursivelyFetchBatch()
 
     elif settings.recurseCombine:
-        Processing.recursivelyCombineBatch()
+        outcome = Processing.recursivelyCombineBatch()
 
     elif settings.recursePreserve:
-        Processing.recursivelyPreserveBatch()
+        outcome = Processing.recursivelyPreserveBatch()
 
     else:
-        Processing.singleLevelBatch()
+        outcome = Processing.singleLevelBatch()
+
+    stopped, resumable = outcome or (False, 0)
 
     # Final summary (in case any were missed or for overall view)
-    BookStatus.reportSummary(settings.dryRun)
+    BookStatus.reportSummary(settings.dryRun, stopped, resumable)
+
+
+def _terminate(signum, frame):
+    #SIGTERM (a service stop, a closing terminal) is handled like Ctrl+C: wind the run down so no book is
+    #left half done, rather than dying mid-write
+    raise KeyboardInterrupt()
 
 
 if __name__ == "__main__":
     # Parse arguments first to get log level
     parser = Settings.buildParser()
     args = parser.parse_args()
+
+    try:
+        signal.signal(signal.SIGTERM, _terminate)
+    except (ValueError, OSError, AttributeError):
+        pass
 
     # Configure logging based on args: the chosen level on the console, always DEBUG in the log file
     numeric_level = getattr(log, args.logLevel, log.INFO)
@@ -160,6 +183,9 @@ if __name__ == "__main__":
     try:
         main(args)
         final_message = "Processing complete."
+    except KeyboardInterrupt:
+        final_message = "Interrupted."
+        exit_code = 130
     except Settings.UserAborted as ua:
         log.info(str(ua))
         final_message = "Exited."

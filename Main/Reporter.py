@@ -11,6 +11,8 @@ ProcessPoolExecutor children and report back through QueueReporter over a multip
 """
 import logging
 import sys
+import threading
+import time
 from typing import NamedTuple, Optional
 
 log = logging.getLogger(__name__)
@@ -129,6 +131,24 @@ class FetchFailed(NamedTuple):
     bookId: str
 
 
+class Notice(NamedTuple):
+    text: str
+
+
+class RecoveryOffer(NamedTuple):
+    #An interrupted run found at startup, described for the user to decide on
+    runId: str
+    started: float             #epoch seconds
+    input: str
+    output: str
+    mode: str                  #"move" or "copy"
+    done: int                  #books already finished
+    unfinished: int            #books that can be finished without fetching again
+    differences: list          #"setting: then -> now" lines where this run's settings differ from the new run's
+    valid: bool = True         #False when the journal can only be discarded or left (damaged, or another version)
+    problem: str = ""
+
+
 class DryRunPlan(NamedTuple):
     #What a run would do, described rather than performed. Every front end renders this same
     #structure, so the terminal plan and the GUI plan can never drift apart.
@@ -148,11 +168,35 @@ class DryRunPlanned(NamedTuple):
     plan: DryRunPlan
 
 
+class BackgroundStatus(NamedTuple):
+    #how much work the worker pool has in hand, whenever that changes. The front end uses it to tell the user
+    #the run is still working (and so is not safe to close) while they are busy answering fetch prompts.
+    running: int
+    queued: int
+
+
+class PromptStarted(NamedTuple):
+    #the run is now waiting on the user (a fetch prompt); a console quiets itself until it ends
+    label: str
+    bookId: str
+
+
+class PromptFinished(NamedTuple):
+    pass
+
+
+class FetchStageFinished(NamedTuple):
+    #every book that needed the user has been dealt with; whatever is still running is unattended
+    pass
+
+
 class RunFinished(NamedTuple):
     skips: list                #relative path strings
     fails: list                #relative path strings
     dryRun: bool
     outputDir: str = ""       #where the finished books are
+    stopped: bool = False     #the run was cut short, so some books were never processed
+    resumable: int = 0        #books with fetched metadata left unfinished, which a later start can complete
 
 
 # ---------- reporter registry ----------
@@ -166,6 +210,10 @@ class Reporter:
     def confirmSettings(self, values):
         #Interactive, not an event: return False to abort the run before anything is touched.
         return True
+
+    def chooseRecovery(self, offers, quick=False):
+        #Interactive, not an event. The safe default is to touch nothing.
+        return {o.runId: "leave" for o in offers}
 
 
 _reporter = None
@@ -261,8 +309,38 @@ def dryRunPlanned(plan):
     _emit(DryRunPlanned(plan))
 
 
-def runFinished(skips, fails, dryRun=False, outputDir=""):
-    _emit(RunFinished(list(skips), list(fails), dryRun, str(outputDir)))
+def runFinished(skips, fails, dryRun=False, outputDir="", stopped=False, resumable=0):
+    _emit(RunFinished(list(skips), list(fails), dryRun, str(outputDir), stopped, resumable))
+
+
+def backgroundStatus(running, queued):
+    _emit(BackgroundStatus(running, queued))
+
+
+def promptStarted(label="", bookId=""):
+    _emit(PromptStarted(label, str(bookId)))
+
+
+def promptFinished():
+    _emit(PromptFinished())
+
+
+def fetchStageFinished():
+    _emit(FetchStageFinished())
+
+
+def chooseRecovery(offers, quick=False):
+    """Ask the front end what to do about each interrupted run found at startup. offers is a list of
+    RecoveryOffer; returns {runId: "resume" | "discard" | "leave"}. With no front end, nothing is touched.
+    quick means the run was started to be unattended, so a terminal must not stop and ask."""
+    if _reporter is None:
+        return {o.runId: "leave" for o in offers}
+    return _reporter.chooseRecovery(offers, quick)
+
+
+def notice(text):
+    """A message for the user that is not tied to a book (recovery results, leftovers found)."""
+    _emit(Notice(text))
 
 
 class QueueReporter(Reporter):
@@ -270,7 +348,7 @@ class QueueReporter(Reporter):
 
     Conversion workers start from a fresh interpreter under the forkserver start method, so they
     inherit neither the installed reporter nor any logging configuration. Each worker installs one of
-    these; processConversions drains the queue in the parent and replays the events into the real
+    these; the Scheduler's pump thread drains the queue in the parent and replays the events into the real
     reporter."""
 
     def __init__(self, queue):
@@ -317,11 +395,54 @@ class ConsoleReporter(Reporter):
         self._progressActive = False
         self._lastPercent = {}
         self._currentBook = None
+        #Events arrive from the run thread and the scheduler's pump thread, so rendering is serialized.
+        self._lock = threading.RLock()
+        #While the user is at a fetch prompt, what the background work reports is held back so it cannot
+        #scribble over the prompt; one status line says it is still going, and the rest is shown afterwards.
+        self._prompting = False
+        self._held = []
+        self._background = (0, 0)
+        self._statusShown = None
 
     def handle(self, event):
+        with self._lock:
+            kind = type(event)
+            if kind is PromptStarted:
+                self._clearProgress()
+                self._prompting = True
+                self._statusShown = None
+                self._showBackground()
+                return
+            if kind is PromptFinished:
+                self._prompting = False
+                held, self._held = self._held, []
+                for item in held:
+                    self._dispatch(item)
+                return
+            if kind is BackgroundStatus:
+                self._background = (event.running, event.queued)
+                if self._prompting:
+                    self._showBackground()
+                return
+            if self._prompting and kind in (StepProgress, BookStep, BookFinished, BookNote):
+                if kind is not StepProgress:  #a progress tick is stale by the time it could be shown
+                    self._held.append(event)
+                return
+            self._dispatch(event)
+
+    def _dispatch(self, event):
         handler = self._HANDLERS.get(type(event))
         if handler:
             handler(self, event)
+
+    def _showBackground(self):
+        running, queued = self._background
+        if self._statusShown == (running, queued) or (running + queued) == 0:
+            self._statusShown = (running, queued)
+            return
+        self._statusShown = (running, queued)
+        waiting = f", {queued} waiting" if queued else ""
+        log.info(f"  Background work: {running} running{waiting}. Don't close this program yet; Ctrl+C stops it safely.")
 
     # --- progress line ---
 
@@ -414,6 +535,18 @@ class ConsoleReporter(Reporter):
         self._clearProgress()
         log.error(event.reason)
 
+    def _onFetchStageFinished(self, event):
+        running, queued = self._background
+        if running + queued:
+            log.info(f"All metadata collected. {running + queued} job{'s' if running + queued != 1 else ''} still running: "
+                     "you can walk away now. Don't close this program until it finishes.")
+        else:
+            log.info("All metadata collected.")
+
+    def _onNotice(self, event):
+        self._clearProgress()
+        log.info(event.text)
+
     def _onDryRunPlanned(self, event):
         self._clearProgress()
         log.info("\n".join(dryRunPlanText(event.plan)))
@@ -423,6 +556,12 @@ class ConsoleReporter(Reporter):
         if event.dryRun:
             log.info("Dry run finished. Nothing was written.")
             return
+
+        if event.stopped:
+            log.warning("The run was stopped before every book was processed. Books not yet started were left untouched.")
+        if event.resumable:
+            log.warning(f"{event.resumable} book{'s' if event.resumable != 1 else ''} with fetched metadata "
+                        "did not finish. Start the program again to resume without fetching them a second time.")
 
         if not event.skips and not event.fails:
             log.info("No books were skipped or failed.")
@@ -460,6 +599,8 @@ class ConsoleReporter(Reporter):
         FetchFailed:   _onFetchFailed,
         DryRunPlanned: _onDryRunPlanned,
         RunFinished:   _onRunFinished,
+        FetchStageFinished: _onFetchStageFinished,
+        Notice:        _onNotice,
     }
 
     # --- interactive ---
@@ -475,3 +616,48 @@ class ConsoleReporter(Reporter):
             elif userInput == 'n':
                 print("Confirmed, exiting...")
                 return False
+
+    def chooseRecovery(self, offers, quick=False):
+        """Ask, at the terminal, what to do about each interrupted run. Unattended (no terminal, or --quick)
+        nothing is touched: the runs are only mentioned, and stay for a later start."""
+        choices = {}
+        interactive = False
+        try:
+            interactive = sys.stdin.isatty() and not quick
+        except Exception:
+            pass
+
+        for offer in offers:
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(offer.started)) if offer.started else "unknown time"
+            print()
+            print(f"An earlier run did not finish ({when}).")
+            print(f"  Input:  {offer.input}")
+            print(f"  Output: {offer.output}  ({offer.mode})")
+            if offer.valid:
+                print(f"  {offer.done} book{'s' if offer.done != 1 else ''} finished, "
+                      f"{offer.unfinished} can be completed without fetching again.")
+                for line in offer.differences:
+                    print(f"  Its settings differ from this run's: {line}")
+                if offer.differences:
+                    print("  Resuming uses the earlier run's own settings for those books; this run's settings apply to everything else.")
+            else:
+                print(f"  This record can't be resumed ({offer.problem}).")
+
+            if not interactive:
+                print("  Leaving it alone for now (unattended run). Start the program without --quick, at a terminal, to resume or discard it.")
+                choices[offer.runId] = "leave"
+                continue
+
+            options = "[r]esume, [d]iscard, [l]eave for later" if offer.valid else "[d]iscard, [l]eave for later"
+            while True:
+                answer = input(f"  {options}: ").strip().lower()[:1]
+                if answer == "r" and offer.valid:
+                    choices[offer.runId] = "resume"
+                elif answer == "d":
+                    choices[offer.runId] = "discard"
+                elif answer == "l":
+                    choices[offer.runId] = "leave"
+                else:
+                    continue
+                break
+        return choices

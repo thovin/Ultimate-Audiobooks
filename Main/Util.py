@@ -17,12 +17,18 @@ import platform
 import urllib.parse
 import re
 import json
-from BookStatus import skipBook, failBook
+import threading
+from BookStatus import skipBook
 import Reporter
 import Naming
+import Safety
+from Safety import RunAborted
 
 log = logging.getLogger(__name__)
 settings = None
+
+#threads each ffmpeg job may use; set per pool worker by the scheduler (0 leaves it to ffmpeg)
+ffmpegThreads = 0
 
 def loadSettings():
     global settings
@@ -51,11 +57,13 @@ class Metadata:
 
 class Conversion:
     #instances are pickled to ProcessPoolExecutor workers, so hold only simple values (no mutagen objects)
-    def __init__(self, file, type, md, duration=-1):
+    def __init__(self, file, type, md, duration=-1, codec=None, label=None):
+        self.label = label        #how the book was announced, so a worker's step lines name it the same way
         self.file = file
         self.type = type
         self.md = md
         self.duration = duration  #seconds of audio, so the worker can report conversion progress
+        self.codec = codec        #audio codec of an MP4-family source, probed by the parent; None otherwise
 
 
 #FLAC, Ogg Vorbis and Opus all keep Vorbis comments, so they share one set of tag branches below
@@ -482,6 +490,9 @@ def open_url_cross_platform(url):
 #to watching the clipboard (ClipboardUrlProvider).
 urlProvider = None
 
+#what a provider returns when the run is being stopped rather than the book skipped
+STOP_FETCH = "\0STOP\0"
+
 def setUrlProvider(provider):
     global urlProvider
     urlProvider = provider
@@ -504,6 +515,7 @@ class ClipboardUrlProvider:
         print("Waiting for URL (copy the book page link, or copy the word 'skip')...")
         while True:
             time.sleep(1)
+            Safety.checkAbort()  #a stop request must not leave the run waiting on a clipboard nobody will touch
             curr = pyperclip.paste()
             if curr == last:
                 continue
@@ -512,20 +524,28 @@ class ClipboardUrlProvider:
             #any other clipboard activity is ignored, same as the original behavior
 
 
-def fetchMetadata(file, track) -> Metadata:
+def fetchMetadata(file, track, searchText=None, skip=None) -> Metadata:
+    """Interactively fetch a book's metadata. file is the book (a file, or for a combined book its chapter
+    folder); track supplies tags to search with. searchText overrides the search when the caller knows
+    better than the tags do, e.g. for chapter folders that have not been merged yet. skip(item, reason) is how
+    a skipped book is recorded; the default moves it straight away, but a book whose chapters are being
+    merged in the background must wait for that to finish."""
+    if skip is None:
+        skip = lambda item, reason: skipBook(item, reason)
     Reporter.bookStep(Reporter.STEP_FETCH, file.name)
     md = Metadata()
-    md.title = getTitle(track)
-    md.author = getAuthor(track)
+    if searchText is None:
+        md.title = getTitle(track)
+        md.author = getAuthor(track)
 
-    if md.title != "" and md.author != "":
-        searchText = md.title + " - " + md.author
-    elif md.title != "":
-        searchText = md.title
-    elif md.author != "":
-        searchText = md.author
-    else:
-        searchText = file.stem
+        if md.title != "" and md.author != "":
+            searchText = md.title + " - " + md.author
+        elif md.title != "":
+            searchText = md.title
+        elif md.author != "":
+            searchText = md.author
+        else:
+            searchText = file.name if file.is_dir() else file.stem
 
     # Construct search query with parentheses around site restrictions
     if settings.fetch == "audible":
@@ -554,11 +574,19 @@ def fetchMetadata(file, track) -> Metadata:
     reason = None
 
     while True:
-        candidate = provider(searchText, searchURL, file, reason)
+        Safety.checkAbort()
+        Reporter.promptStarted(file.name, str(file))
+        try:
+            candidate = provider(searchText, searchURL, file, reason)
+        finally:
+            Reporter.promptFinished()
         reason = None
 
+        if candidate == STOP_FETCH:
+            raise RunAborted()
+
         if candidate is None or candidate.strip().upper() == "SKIP":
-            skipBook(file, "User skipped during metadata fetch")
+            skip(file, "User skipped during metadata fetch")
             return None
 
         candidate = candidate.strip()
@@ -652,7 +680,8 @@ AUDIO_EXTENSIONS = {'.m4a', '.m4b', '.mp3', '.mp4'} | ALWAYS_TRANSCODE_TYPES
 
 def getAudioFiles(folderPath, batch = -1, recurse = False):
     globber = folderPath.rglob if recurse else folderPath.glob
-    files = [f for f in globber('*') if f.is_file() and f.suffix.lower() in AUDIO_EXTENSIONS]
+    files = [f for f in globber('*') if f.is_file() and f.suffix.lower() in AUDIO_EXTENSIONS
+             and not Safety.isPartial(f)]  #a leftover partial from a crashed run is not a book
 
     if batch == -1 or len(files) < batch:
         return files
@@ -691,6 +720,16 @@ _PROGRESS_LINE = re.compile(r'^([a-z_]+)=(.*)$')
 FFMPEG_PROGRESS_ARGS = ['-progress', 'pipe:1', '-nostats']
 
 
+def _dieWithParent():
+    #Linux: have the kernel kill this ffmpeg if the worker that started it is killed, so a dead worker
+    #cannot leave an encode running unseen (its retry would otherwise race it for the CPU)
+    try:
+        import ctypes, signal
+        ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGKILL)  #PR_SET_PDEATHSIG
+    except Exception:
+        pass
+
+
 def runFfmpeg(cmd, step, label, totalSeconds=-1):
     """Run ffmpeg, turning its -progress output into StepProgress events. Returns True on success.
 
@@ -699,7 +738,8 @@ def runFfmpeg(cmd, step, label, totalSeconds=-1):
     pairs are collected and logged as warnings once the process exits."""
     messages = []
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                preexec_fn=_dieWithParent if platform.system() == 'Linux' else None)
     except FileNotFoundError:
         log.error("ffmpeg not found. Install ffmpeg and make sure it is on PATH.")
         return False
@@ -734,106 +774,109 @@ def runFfmpeg(cmd, step, label, totalSeconds=-1):
     return proc.returncode == 0
 
 
-def convertToM4B(file, type, md, settings, duration=-1): #This is run parallel through ProcessPoolExecutor, which limits access to globals
-    #When copying we create the new file in destination, otherwise the new file will be copied and there will be an extra original
-    #When moving we convert in place and allow the move to be handled in EOF processing
-    #Returns the converted file's path, or None on failure
-    file = Path(file)  # Ensure file is a Path object (may be string after ProcessPoolExecutor pickling)
-    originalFile = file
-    label = file.name
-    Reporter.bookStep(Reporter.STEP_CONVERT, label)
+class ConversionError(Exception):
+    """A conversion that did not produce a book. source is the original file."""
+    def __init__(self, source):
+        super().__init__(f"Conversion failed: {source}")
+        self.source = Path(source)
 
-    #the name comes from the --rename template (see Naming.resolve), chosen in the parent so concurrent
-    #workers can't be handed the same one
-    stem = md.fileStem or Naming.sanitizeName(file.stem)
-    newPath = getUniquePath(stem + ".m4b", md.bookPath)
-    tempPath = newPath.with_suffix(".mp4")  #ffmpeg picks the container from the extension; renamed to .m4b when done
 
-    if settings.move:
-        file = sanitizeFile(file)
-    else:
-        folder, filename = os.path.split(str(file))
-        copyFile = shutil.copy(str(file), os.path.join(folder, f"COPY{filename}"))
-        file = sanitizeFile(copyFile)
+def tagFile(path, md):
+    """Write md's tags into the file at path. Raises on any failure, so a caller working on a partial copy
+    discards it instead of committing a book whose tags did not land."""
+    track = mutagen.File(path, easy=True)
+    if track is None:
+        raise OSError(f"{Path(path).name} could not be reopened to write its tags")
+    cleanMetadata(track, md)
 
+
+def _aacCommand(source, target, loglevel):
     cmd = ['ffmpeg',
            '-nostdin',  #never prompt on stdin (a prompt would deadlock ProcessPoolExecutor workers)
-           '-y',        #overwrite leftover temp output from a previous crashed run
-           '-i', str(file),  #input file (convert Path to string for subprocess)
-           '-c:a', 'aac', '-q:a', '3', #transcode to AAC (MP3-in-MP4 is nonstandard; Apple's AVFoundation won't decode it)
+           '-y',        #the target is this job's own partial, so a leftover from a retried job is fine to replace
+           '-i', 'file:' + str(source),  #file: keeps a name like "a:b.mp3" or "-x.mp3" from being read as a protocol or option
+           '-c:a', 'aac', '-q:a', '3',  #transcode to AAC (MP3-in-MP4 is nonstandard; Apple's AVFoundation won't decode it)
            '-vn',   #disable video
            '-hide_banner',  #suppress version/build info header
-           '-loglevel', 'warning',
-           *FFMPEG_PROGRESS_ARGS,
-           str(tempPath)]  #convert Path to string for subprocess
+           '-loglevel', loglevel]
+    if ffmpegThreads > 0:
+        cmd += ['-threads', str(ffmpegThreads)]
+    return cmd + [*FFMPEG_PROGRESS_ARGS, 'file:' + str(target)]
 
 
-    def conversionFailed():
-        nonlocal file
-        if not settings.move:
-            #remove the working copy; the untouched original is what should be reported/moved
-            file.unlink(missing_ok=True)
-            file = originalFile
-        failBook(file, "Conversion failed")
-        return None
+def convertToM4B(file, type, md, settings, duration=-1, codec=None, label=None):
+    """Convert one book to an .m4b at its claimed destination. Runs in a pool worker.
 
-    if duration <= 0:
-        duration = getDuration(file)
+    The output is built as a hidden partial beside the destination, checked, tagged if --clean asks (the
+    tags go on the partial, never on the original), and only then renamed into place. In move mode the
+    source is deleted last, after the output is in place. Raises ConversionError on any failure, leaving
+    the source exactly where it was; the parent marks the book failed from that (workers must not touch
+    the skip/fail bookkeeping, whose module state is empty in a worker)."""
+    file = Path(file)  # may be a string after ProcessPoolExecutor pickling
+    label = label or file.name
+    Reporter.bookStep(Reporter.STEP_CONVERT, label)
 
-    if type == '.mp3':
-        log.debug("Converting MP3 to M4B")
-        if not runFfmpeg(cmd, Reporter.STEP_CONVERT, label, duration):
-            return conversionFailed()
+    #the name comes from the --rename template (see Naming.resolve), chosen and claimed in the parent so
+    #concurrent workers can't be handed the same one
+    stem = md.fileStem or Naming.sanitizeName(file.stem)
+    final = Path(md.bookPath) / (stem + ".m4b")
+    partial = Safety.partialFor(final, suffix=".mp4")  #ffmpeg picks the container from the extension
+    final.parent.mkdir(parents=True, exist_ok=True)
+    partial.unlink(missing_ok=True)  #a retried job starts clean
 
-        file.unlink() #if not settings.move, a copy is created which this deletes. Nondestructive.
-        return tempPath.rename(newPath)
+    wantTags = bool(settings.fetch and settings.clean)
 
-    elif type == '.mp4' or type == '.m4a' or type == '.m4b':
-        codec = getAudioCodec(file)
-        if codec in ('aac', 'alac'):
-            log.debug("Moving MP4/M4A/M4B audio into M4B container")
-            #already an MP4 container with Apple-compatible audio; a rename is all that's needed. shutil.move handles cross-device paths.
-            return Path(shutil.move(str(file), str(newPath))) #if not settings.move, a copy is created which this moves. Nondestructive.
+    try:
+        if type in ('.mp4', '.m4a', '.m4b') and (codec or getAudioCodec(file)) in ('aac', 'alac'):
+            #already an MP4 container with Apple-compatible audio: no encode, just place it (and tag the copy)
+            log.debug("Placing MP4/M4A/M4B audio as M4B")
+            return Safety.placeFile(file, final, settings.move, tag=(lambda p: tagFile(p, md)) if wantTags else None)
 
-        log.debug(f"Transcoding non-AAC/ALAC audio ({codec}) to AAC for M4B compatibility")
-        cmd_mp4 = ['ffmpeg',
-                   '-nostdin',  #never prompt on stdin (a prompt would deadlock ProcessPoolExecutor workers)
-                   '-y',        #overwrite leftover temp output from a previous crashed run
-                   '-i', str(file),
-                   '-c:a', 'aac', '-q:a', '3', #transcode to AAC (source codec isn't Apple-compatible in an MP4 container)
-                   '-vn',   #disable video
-                   '-hide_banner',
-                   '-loglevel', 'error',
-                   *FFMPEG_PROGRESS_ARGS,
-                   str(tempPath)]
-        if not runFfmpeg(cmd_mp4, Reporter.STEP_CONVERT, label, duration):
-            return conversionFailed()
+        if type == '.mp3':
+            log.debug("Converting MP3 to M4B")
+            loglevel = 'warning'
+        elif type in ('.mp4', '.m4a', '.m4b'):
+            log.debug("Transcoding non-AAC/ALAC audio to AAC for M4B compatibility")
+            loglevel = 'error'
+        elif type in ALWAYS_TRANSCODE_TYPES:
+            log.debug(f"Converting {type} to M4B")
+            loglevel = 'error'
+        else:
+            log.error(f"Unsupported type {type} for conversion of {file.name}")
+            raise ConversionError(file)
 
-        file.unlink()
-        return tempPath.rename(newPath)
+        expected = Safety.probeDuration(file)
+        if duration <= 0:
+            duration = expected if expected else getDuration(file)
 
-    elif type in ALWAYS_TRANSCODE_TYPES:
-        log.debug(f"Converting {type} to M4B")
-        cmd_other = ['ffmpeg',
-                     '-nostdin',  #never prompt on stdin (a prompt would deadlock ProcessPoolExecutor workers)
-                     '-y',        #overwrite leftover temp output from a previous crashed run
-                     '-i', str(file),
-                     '-c:a', 'aac',  #transcode to AAC (none of these codecs can be stream-copied into an MP4 container)
-                     '-q:a', '3',  #VBR quality ~128-160kbps
-                     '-vn',  #disable video
-                     '-hide_banner',  #suppress version/build info header
-                     '-loglevel', 'error',
-                     *FFMPEG_PROGRESS_ARGS,
-                     str(tempPath)]
-        if not runFfmpeg(cmd_other, Reporter.STEP_CONVERT, label, duration):
-            return conversionFailed()
+        if not runFfmpeg(_aacCommand(file, partial, loglevel), Reporter.STEP_CONVERT, label, duration):
+            raise ConversionError(file)
+        if not Safety.verifyOutput(partial, expected or -1):
+            log.error(f"Converted output for {file.name} did not verify (missing, empty or the wrong length)")
+            raise ConversionError(file)
+        if wantTags:
+            tagFile(partial, md)
+        Safety.commit(partial, final)
+    except ConversionError:
+        partial.unlink(missing_ok=True)
+        raise
+    except Exception:
+        log.error(f"Error converting {file.name}", exc_info=True)
+        partial.unlink(missing_ok=True)
+        raise ConversionError(file) from None
 
-        file.unlink()
-        return tempPath.rename(newPath)
+    if settings.move:
+        file.unlink(missing_ok=True)  #only now that the output is in place
+    return final
 
-    else:
-        log.error(f"Unsupported type {type} for conversion of {file.name}")
-        return conversionFailed()
+
+def placeBook(file, final, md, settings, label=None):
+    """Copy or move one book (no conversion) to its claimed destination, whole or not at all. Runs in a
+    pool worker. Tags, when --clean asks, go on the copy; the original is never rewritten."""
+    file = Path(file)
+    Reporter.bookStep(Reporter.STEP_MOVE if settings.move else Reporter.STEP_COPY, label or file.name, str(Path(final).parent))
+    wantTags = bool(settings.fetch and settings.clean)
+    return Safety.placeFile(file, final, settings.move, tag=(lambda p: tagFile(p, md)) if wantTags else None)
 
 
 def registerCustomKeys(track):
@@ -1034,8 +1077,8 @@ def cleanMetadata(track, md):
         if md.volumeNumber:
             track['series_index'] = [str(md.volumeNumber)]
 
-    log.debug("Metadata cleaned")
     track.save()
+    log.debug("Metadata cleaned")
 
 def buildOpf(md):
     #Audiobookshelf's OPF reader (server/utils/parsers/parseOpfMetadata.js) is the compatibility target, and it is
@@ -1153,19 +1196,21 @@ def createSidecar(md):
 #Destinations handed out this run but not yet on disk (queued conversions), so two books that a
 #template maps to the same name get distinct paths. Cleared when a run starts.
 claimedPaths = set()
+_claimLock = threading.Lock()  #the check and the claim must be one step once more than one thread plans books
 
 
 def getUniquePath(fileName, outpath, claim=False):
     #claim=True reserves the result for this run; only the parent process, which sees every book, should claim
     counter = 1
     type = Path(fileName).suffix
-    currPath = Path(outpath) / fileName
-    while os.path.exists(currPath) or currPath in claimedPaths:
-        currPath = Path(outpath) / Path(str(Path(fileName).stem) + " - " + str(counter) + type)
-        counter += 1
+    with _claimLock:
+        currPath = Path(outpath) / fileName
+        while os.path.exists(currPath) or currPath in claimedPaths:
+            currPath = Path(outpath) / Path(str(Path(fileName).stem) + " - " + str(counter) + type)
+            counter += 1
 
-    if claim:
-        claimedPaths.add(currPath)
+        if claim:
+            claimedPaths.add(currPath)
     return currPath
 
 

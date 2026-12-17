@@ -19,6 +19,9 @@ import LogSetup
 import BookStatus
 import Util
 import Naming
+import Safety
+import Processing
+import time
 
 log = logging.getLogger(__name__)
 
@@ -144,6 +147,18 @@ class GuiReporter(Reporter.Reporter):
     def confirmSettings(self, values):
         return True  #pressing Start is the confirmation
 
+    def chooseRecovery(self, offers, quick=False):
+        #asked from the run thread, answered on the Tk thread (dialogs may only be shown there)
+        answers = queue.Queue()
+        self.eventQueue.put(RecoveryRequest(offers, answers))
+        return answers.get()
+
+
+class RecoveryRequest(NamedTuple):
+    #not a run event: the run thread asking the window to put a question to the user
+    offers: list
+    answers: object
+
 
 class GuiUrlProvider:
     """Feeds book URLs to Util.fetchMetadata from the GUI's fetch panel instead of the clipboard.
@@ -159,7 +174,11 @@ class GuiUrlProvider:
         #reason explains why the previous link was rejected, so the panel can re-prompt with it
         #the worker thread is the one Reporter attributes events to, so this is the waiting book
         self.app.fetchRequests.put((searchText, searchURL, file.name, reason, Reporter._currentBookId))
-        return self.responses.get()
+        while True:
+            try:
+                return self.responses.get(timeout=0.25)
+            except queue.Empty:
+                Safety.checkAbort()  #a stop request must not leave the run waiting on a panel nobody will answer
 
 
 def hide(widget):
@@ -603,13 +622,24 @@ class ActivityView(ctk.CTkScrollableFrame):
             self._card("🧪  Dry run finished", [], titleColor="warning", accent="warning")
             return
 
+        extras = []
+        if event.stopped:
+            extras.append(("⏹️  The run was stopped. Books not yet started were left untouched.", "warning"))
+        if event.resumable:
+            extras.append((f"♻️  {event.resumable} book(s) with fetched metadata did not finish. "
+                           "Start the program again to resume them without fetching again.", "warning"))
+
         if not event.skips and not event.fails:
+            if extras:
+                self._card("⏹️  Stopped", extras + where, titleColor="warning", accent="warning")
+                return
             self._card("✅  Finished", [("All books processed cleanly.", "muted")] + where,
                        titleColor="success", accent="success")
             return
 
         lines = [(f"⏭️  {item}", "warning") for item in event.skips]
         lines += [(f"❌  {item}", "error") for item in event.fails]
+        lines += extras
         lines += where
         accent = "error" if event.fails else "warning"
         self._card(f"🏁  Finished — {len(event.skips)} skipped, {len(event.fails)} failed", lines,
@@ -645,6 +675,7 @@ class App(ctk.CTk):
         Util.setUrlProvider(self.urlProvider)
         self.currentSearchURL = None
         self._waitingBookId = None
+        self._background = (0, 0)
         self._clipboardBaseline = ""
         self._clipboardTick = 0
 
@@ -687,6 +718,15 @@ class App(ctk.CTk):
             self._toggleLogDrawer()
 
     def _onClose(self):
+        if self.workerThread and self.workerThread.is_alive():
+            if not messagebox.askyesno(
+                    "A run is still working",
+                    "Books are still being processed. Closing now stops them.\n\n"
+                    "Your original files are not touched, and anything half-written is removed. Books whose "
+                    "metadata was already fetched can be finished next time without fetching them again.\n\n"
+                    "Close anyway?"):
+                return
+            Processing.abortNow()
         state = {
             "geometry": self.geometry(),
             "sidebarWidth": self.paned.sash_coord(0)[0],
@@ -1306,6 +1346,9 @@ class App(ctk.CTk):
         total = self.activity.totalBooks
         done = self.activity.finishedCount
         tally = f"  ·  {done}/{total} done" if total > 0 else ""
+        running, queued = self._background
+        if running + queued:
+            tally += f"  ·  {running + queued} in the background"
 
         if len(active) == 1:
             self.statusLabel.configure(text=active[0].statusText() + tally)
@@ -1365,7 +1408,44 @@ class App(ctk.CTk):
 
     def _onRunFinished(self, event):
         self._sawRunFinished = True
+        self._background = (0, 0)
         self.activity.runFinished(event)
+
+    def _onBackgroundStatus(self, event):
+        self._background = (event.running, event.queued)
+        self._updateStatus()
+
+    def _onFetchStageFinished(self, event):
+        running, queued = self._background
+        if running + queued:
+            self.statusLabel.configure(text=f"All metadata collected - {running + queued} job(s) still running. "
+                                            "You can walk away; don't close the window yet.")
+        else:
+            self.statusLabel.configure(text="All metadata collected")
+
+    def _onNotice(self, event):
+        log.info(event.text)
+        self.statusLabel.configure(text=event.text)
+
+    def _onRecoveryRequest(self, request):
+        #one question per interrupted run: yes = resume, no = discard, cancel = leave it for later
+        answers = {}
+        for offer in request.offers:
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(offer.started)) if offer.started else "an unknown time"
+            if offer.valid:
+                text = (f"A run started {when} did not finish.\n\nInput: {offer.input}\nOutput: {offer.output} ({offer.mode})\n\n"
+                        f"{offer.done} book(s) finished; {offer.unfinished} can be completed without fetching again.")
+                if offer.differences:
+                    text += ("\n\nIts settings differ from the current ones:\n  " + "\n  ".join(offer.differences) +
+                             "\nResuming uses that run's own settings for those books.")
+                text += "\n\nYes: resume it\nNo: discard its leftovers (originals are never touched)\nCancel: decide later"
+                answer = messagebox.askyesnocancel("Unfinished run found", text)
+                answers[offer.runId] = "resume" if answer else ("discard" if answer is False else "leave")
+            else:
+                text = (f"A run started {when} left a record that can't be resumed ({offer.problem}).\n\n"
+                        "Discard it? (Choose No to leave it for later.)")
+                answers[offer.runId] = "discard" if messagebox.askyesno("Unfinished run found", text) else "leave"
+        request.answers.put(answers)
 
     def _pollLogs(self):
         try:
@@ -1577,6 +1657,10 @@ App._EVENT_RENDERERS = {
     Reporter.FetchFailed:   "_onFetchFailed",
     Reporter.DryRunPlanned: "_onDryRunPlanned",
     Reporter.RunFinished:   "_onRunFinished",
+    Reporter.BackgroundStatus:    "_onBackgroundStatus",
+    Reporter.FetchStageFinished:  "_onFetchStageFinished",
+    Reporter.Notice:              "_onNotice",
+    RecoveryRequest:              "_onRecoveryRequest",
 }
 
 
