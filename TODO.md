@@ -5,7 +5,6 @@ Planned work for Ultimate Audiobooks. Items marked *(from code)* come from exist
 ## Features
 
 - [ ] Implement `--recursePreserve` *(from code: `Processing.py`)*
-- [x] Implement `--create INFOTEXT` (writes `metadata.nfo`)
 - [ ] Add an in-place mode that performs fetch, clean, convert and create on files where they already are, without copying or moving them to an output folder (working name `--inPlace`; CLI and GUI)
   - Operations: tag writing (`--fetch` + `--clean`), `--convert`, and sidecar creation beside the book. No output folder, no `--rename` layout, no skips/fails folders (problem books are simply left alone, as in copy mode today)
   - Mutually exclusive with `--move` and `--output`; `--rename` is either invalid with it or means renaming within the same folder. Decide which
@@ -47,54 +46,12 @@ Planned work for Ultimate Audiobooks. Items marked *(from code)* come from exist
 ## GUI
 
 - [ ] Add a Stop button that gracefully ends a run, so users can change settings or cut short a batch size larger than they have time for
+  - **Groundwork in place, no button yet:** `Processing.requestStop()` (graceful, also unblocks a pending fetch panel) and `Processing.abortNow()`; closing the window mid-run now asks first and aborts safely. The CLI already does the graceful stop on Ctrl+C and aborts on the second press.
   - Stop should finish or cleanly abandon the current book, never leave a half-written file in the output or a half-moved book in the input
   - Should work while waiting on a fetch (clipboard or paste panel), not only during conversion
   - The closing summary should still report what was processed, skipped and left untouched
   - Open: finish the current book, or cancel in-flight conversions immediately?
   - Open: should the CLI get the same behavior on Ctrl+C?
-
-## Threading / performance
-
-- [ ] Improve threading so the run isn't gated on one step at a time
-  - Today the per-book loop in the parent is serial (fetch, tag, resolve destination), and conversions and merges are queued and run afterwards in a `ProcessPoolExecutor` (`Processing.py`). I haven't confirmed whether conversion starts before the fetch loop finishes; if not, a long interactive fetch session leaves the CPU idle
-  - Start conversions as soon as a book's metadata is settled, so ffmpeg work overlaps with the user fetching the next book
-  - Prefetch: open the next book's search while the user is finishing the current one
-  - Non-interactive work (probing codecs, reading tags, merging non-transcoding chapters, tagging) shouldn't wait on the fetch loop
-  - Worker count: `psutil` heuristic vs. disk I/O limits (copying/moving large files, spinning disks) and per-ffmpeg thread settings, so N workers don't each also spawn many ffmpeg threads
-  - Keep the front-end contract intact: events must still be attributed to the right `bookId` when work for several books is in flight, and `Reporter`/`GuiReporter` need to handle interleaved progress
-  - Shared state needs auditing for concurrent use: destination-name reservations (`getUniquePath(..., claim=True)`), the "current book" set by `Reporter.bookStarted`, and skip/fail tracking in `BookStatus`
-  - Must cooperate with the GUI Stop button, which needs to cancel or drain queued work cleanly
-  - Failure isolation: one failed worker shouldn't take down the pool or lose the other books' results
-
-- [ ] Reorder the pipeline so interactive fetch happens before, or concurrently with, chapter combination
-  - Today `--recurseCombine` merges each subfolder into one file in `Ultimate temp` first, then processes the result as an ordinary single-level book (per `CLAUDE.md`), so the user waits through all the merging before the first fetch prompt appears, and fetch sees a merged file rather than the original chapter folder
-  - Goal: merges run in the background (or after fetch) while the user is working through fetch prompts, so neither side waits on the other
-  - Needs a book identity that exists before the merged file does: fetch and `--rename` would key on the chapter folder, not the merged temp file. `bookId` is already "the original file or folder path", which helps, but the merged name is deliberately untemplated and `{filename}` comes from `BookStatus.getOriginalPath`, so those paths need re-checking
-  - Fetch currently starts from tags read from the merged file (`readTags`, title, composer, album artist); before a merge exists, tags and the search text would have to come from the chapter files or folder name instead, and merged output may carry different tags
-  - State to carry between stages: per-book fetched metadata waiting for its merge to finish (and the reverse), with a clear owner for each and a defined hand-off
-  - Failure handling: a failed or skipped merge after a fetch has been done (or the other way round) must not lose the user's fetch work, and a skipped fetch must not leave an orphaned merged file or a half-built temp folder
-  - Partial merges and `--batch`: decide whether merges for books beyond the batch limit should start at all
-  - Progress reporting: the Reporter events and GUI rows need to show a book as "merging" and "awaiting fetch" at the same time, in either order
-  - Tightly coupled to the threading item above and the GUI Stop button; design them together rather than separately
-  - Interacts with Duplicates (duplicate checks need the fetched identity, which now may exist before the merged file does)
-
-## Failure safety / recovery
-
-- [ ] Make a crash or interrupted run safe: no lost or damaged books, and no stray temp files left for the user to find and clean up by hand
-  - Inventory what can be left behind: the `Ultimate temp` merge folder and its merged files, half-written `.m4b` from a conversion worker, ffmpeg intermediates and sanitized copies, claimed-but-unwritten output names, a half-copied or half-moved book, and (move mode) an original whose tags `--clean` already rewrote before the move finished
-  - Prevention first: write every output to a temporary name in the destination folder and rename into place only when complete, so an output either exists whole or not at all
-  - In move mode, never remove or move a source until the output is verified (exists, non-zero, `ffprobe` reads it, duration roughly matches)
-  - Cleanup that runs however the run ends: `try/finally` around each book's temp work, plus handlers for Ctrl+C and SIGTERM in the CLI. Workers that are killed need their temp files found and removed by the parent
-  - Per-book error handling: any exception inside one book's fetch, merge, convert, tag or move marks that book failed (with the reason) and the run carries on; only genuinely global problems (no ffmpeg, unwritable output) end it. Overlaps with the merge item "skip a book that errors during merge" and with the Clean item about unhandled `save()` errors
-  - Worker isolation: a crashed or killed `ProcessPoolExecutor` worker (e.g. out of memory in ffmpeg) raises `BrokenProcessPool` and loses every queued job; contain it so other books still finish and the failed one is reported
-  - Fewer crashes is the main lever, but not the only one: more concurrency means more half-finished work in flight when something does go wrong, so the threading item makes this item more important, not less
-  - Recovery after a crash, within the clean-and-fresh principle (no memory of past runs): a new run may inspect what is on disk (a leftover `Ultimate temp`, stray temp-named files in the output) and tell the user or offer to clear it, but must not rely on any saved state from before. Decided: this is acceptable
-  - Decide what the startup check does: warn only, or offer to delete; never delete automatically, since a leftover merged file may be the only copy of a book in move mode. Needs a way to recognize this tool's own leftovers (naming convention or marker) so it never touches the user's files. Under `--quick` or in scripts: warn and continue
-  - Use a per-run uniquely named temp folder so a leftover from a crashed run can never be confused with, or overwritten by, the current run's files; decide whether it lives inside the output, next to the input, or in the system temp dir (disk space on a different drive, and cross-device moves, matter for large merges)
-  - Dry run should say where temp files would go
-  - Report in the closing summary: books that failed, what was cleaned up, and anything that could not be cleaned and where it is
-  - Test by injecting failures (kill a worker mid-conversion, fail ffmpeg mid-merge, full disk, read-only output, Ctrl+C at each stage) and checking nothing is lost or left behind
-  - Shares design with the GUI Stop button (graceful end uses the same cleanup path), the Cleanup item (empty-dir removal must not run over a failed book's folder), and the pipeline reorder (state held between stages is exactly what a crash would strand)
 
 ## Packaging
 
@@ -172,10 +129,12 @@ Planned work for Ultimate Audiobooks. Items marked *(from code)* come from exist
 
 - [ ] Make `--recurseCombine` work with copy mode, not just `--move` *(from code: `FileMerger.py`)*
 - [ ] Delete chapter files and folder after merging, without touching subfolders *(from code: `FileMerger.py`)*
+  - Chapter files are now removed (after the final output exists); the emptied chapter folder is still left behind, which the Cleanup item covers
 - [ ] Detect odd disc-number formats *(from code: `FileMerger.py`)*
 - [ ] Handle multi-disc books with no disc tags *(from code: `FileMerger.py`)*
 - [ ] Keep original chapter names in chapter metadata *(from code: `FileMerger.py`)*
 - [ ] Skip a book that errors during merge instead of crashing the whole run *(from code: `FileMerger.py`)*
+  - Implemented, awaiting verification: a plan or merge failure now fails only that book (chapters left intact, moved to the fails folder in move mode)
 - [ ] Parse known ffmpeg warnings instead of passing them through *(from code: `FileMerger.py`)*
 
 ## Docs
