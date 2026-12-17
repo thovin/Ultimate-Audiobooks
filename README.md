@@ -56,7 +56,7 @@ Tag support varies by format. `.wav` files carry no readable tags, so `--fetch` 
 - `-CL, --clean`
   Overwrite file tags with fetched metadata (use together with `--fetch`).
 - `-CR, --create [INFOTEXT|OPF]`
-  Generate metadata sidecar files. (**INFOTEXT is not yet implemented — an OPF is currently created for either choice**)
+  Generate a metadata sidecar file beside each book: `metadata.opf` for OPF, or a plain-text `metadata.nfo` in the layout Audiobookshelf reads for INFOTEXT. Existing files are skipped unless `--force`.
 - `-FO, --force`
   Overwrite existing sidecar files (**not yet implemented**).
 

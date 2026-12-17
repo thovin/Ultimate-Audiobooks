@@ -4,7 +4,7 @@ from pathlib import Path
 import mutagen
 import mutagen.mp3
 from Util import (Metadata, Conversion, fetchMetadata, cleanMetadata, convertToM4B,
-                  getAudioFiles, getUniquePath, calculateWorkerCount, createOpf,
+                  getAudioFiles, getUniquePath, calculateWorkerCount, createSidecar,
                   canReadTags, canWriteTags, readTags, mergeMetadata, claimedPaths, ALWAYS_TRANSCODE_TYPES)
 from FileMerger import combineAndFindChapters, pendingMerges, runMergeJob, failMerge, finishMerge
 from BookStatus import skipBook, failBook, getOriginalPath
@@ -351,7 +351,7 @@ def processFile(file, index=0, total=0):
     Path(md.bookPath).mkdir(parents = True, exist_ok = True)
 
     if settings.fetch and settings.create:
-        createOpf(md)
+        createSidecar(md)
 
     if settings.convert:
         log.debug(f"Queueing {file.name} for conversion")

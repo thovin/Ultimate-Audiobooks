@@ -1089,15 +1089,65 @@ def buildOpf(md):
     )
 
 
-def createOpf(md):
-    opfPath = Path(md.bookPath) / "metadata.opf"
-    if opfPath.exists() and not settings.force:
-        log.debug(f"{opfPath} already exists; skipping (use --force to overwrite)")
+def buildInfoText(md):
+    #The format is Audiobookshelf's .nfo reader (server/utils/parsers/parseNfoMetadata.js), which is also what its docs
+    #show: one case-insensitive "Label: value" line per field, split at the first colon, then a "Book Description"
+    #heading (underlined with ===) followed by the description running to the end of the file. The labels have to be
+    #the ones it knows: "Series Name" and "Position in Series" (not "Series"/"Volume"), "Release Date" for the year.
+    #There is no wider audiobook .nfo standard (Kodi/Jellyfin's .nfo is a different, XML schema), so this is a
+    #human-readable text file shaped for that one reader; the OPF is the portable sidecar.
+    def clean(value):
+        return "" if value is None else str(value).strip()
+
+    authors = [clean(a) for a in md.authors] if md.authors else [clean(md.author)]
+    narrators = [clean(n) for n in md.narrators] if md.narrators else [clean(md.narrator)]
+    hasSeries = bool(clean(md.series))
+    fields = [
+        ("Title", md.title),
+        ("Author", ", ".join(a for a in authors if a)),
+        ("Narrator", ", ".join(n for n in narrators if n)),
+        ("Series Name", md.series),
+        ("Position in Series", md.volumeNumber if hasSeries else ""),
+        ("Genre", ", ".join(clean(g) for g in (md.genres or []) if clean(g))),
+        ("Release Date", md.publishYear),
+        ("Publisher", md.publisher),
+        ("ISBN", md.isbn),
+        ("ASIN", md.asin),
+    ]
+    lines = [f"{key}: {clean(value)}" for key, value in fields if clean(value)]
+    #the reader derives a subtitle by splitting the title at ": ", so a separate subtitle goes into the title line
+    if clean(md.subtitle) and lines and lines[0].startswith("Title: "):
+        lines[0] += f": {clean(md.subtitle)}"
+    if clean(md.summary):
+        lines += ["", "Book Description", "================", clean(md.summary)]
+    return "\n".join(lines) + "\n"
+
+
+def _writeSidecar(md, fileName, build, label):
+    path = Path(md.bookPath) / fileName
+    if path.exists() and not settings.force:
+        log.debug(f"{path} already exists; skipping (use --force to overwrite)")
         return
 
     Reporter.bookStep(Reporter.STEP_SIDECAR, md.title)
-    log.debug("Write OPF file")
-    opfPath.write_text(buildOpf(md), encoding="utf-8")
+    log.debug(f"Write {label} file")
+    path.write_text(build(md), encoding="utf-8")
+
+
+def createOpf(md):
+    _writeSidecar(md, "metadata.opf", buildOpf, "OPF")
+
+
+def createInfoText(md):
+    _writeSidecar(md, "metadata.nfo", buildInfoText, "infotext")
+
+
+def createSidecar(md):
+    #the one entry point for --create; settings.create is "OPF" or "INFOTEXT"
+    if settings.create == "INFOTEXT":
+        createInfoText(md)
+    else:
+        createOpf(md)
 
 
 #Destinations handed out this run but not yet on disk (queued conversions), so two books that a

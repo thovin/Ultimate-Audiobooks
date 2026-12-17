@@ -25,7 +25,7 @@ log = logging.getLogger(__name__)
 PAD = 14
 FETCH_OPTIONS = ["Off", "Audible", "Goodreads", "Both"]
 FETCH_INPUT_MODES = ["Clipboard (copy link)", "Paste box"]
-CREATE_OPTIONS = ["Off", "OPF"]  #INFOTEXT not yet implemented
+CREATE_OPTIONS = ["Off", "OPF", "Infotext"]
 LOG_LEVELS = ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 #The drawer defaults to DEBUG because logging is diagnostics only now - the run itself narrates
 #itself through Reporter events into the activity view, so at INFO the drawer is nearly empty and
@@ -1493,7 +1493,7 @@ class App(ctk.CTk):
 
         fetch = saved.get("fetch")
         self.fetchMenu.set(fetch.capitalize() if fetch in ("audible", "goodreads", "both") else "Off")
-        self.createMenu.set("OPF" if saved.get("create") else "Off")
+        self.createMenu.set({"OPF": "OPF", "INFOTEXT": "Infotext"}.get(saved.get("create"), "Off"))
 
         #after fetch is set, since the default layout depends on it
         self._renameDefault = self._defaultRenameTemplate()
